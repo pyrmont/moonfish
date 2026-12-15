@@ -1,0 +1,7 @@
+/.wattle/
+/.zig-cache/
+/tmp/
+/zig-out/
+.DS_Store
+AGENTS.md
+PLAN.md

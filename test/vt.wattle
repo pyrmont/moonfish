@@ -23,6 +23,31 @@
     (set prev s))
   (vt/snapshot client))
 
+; Returns the snapshots of one terminal of cols by rows after it is fed each
+; of chunks in turn.
+(defn- states [cols rows & chunks]
+  (def t (vt/new cols rows))
+  (map (fn [c] (vt/feed t c) (vt/snapshot t)) chunks))
+
+; Checks that the diff from each state to each later one turns a client
+; showing the first into one showing the second.
+(defn- check-diffs [cols rows & chunks]
+  (def ss (apply states cols rows chunks))
+  (for i 0 (length ss)
+    (for j (+ i 1) (length ss)
+      (def client (vt/new cols rows))
+      (var prev (vt/snapshot client))
+      (each s (array/slice ss 0 (+ i 1))
+        (vt/feed client (vt/diff prev s))
+        (set prev s))
+      (vt/feed client (vt/diff (ss i) (ss j)))
+      (is (= (ss j) (vt/snapshot client)) (string/format "%d to %d" i j)))))
+
+; Returns the diff between the last two states of one terminal.
+(defn- last-diff [cols rows & chunks]
+  (def ss (apply states cols rows chunks))
+  (vt/diff (ss (- (length ss) 2)) (ss (- (length ss) 1))))
+
 (deftest feed-and-text
   (def s (snap "hello\r\nworld"))
   (is (== ["hello" "world" "" "" ""] (vt/text s)))
@@ -68,7 +93,7 @@
 (deftest osc8-passes-through
   (def s (snap "\e]8;;https://example.com\e\\link\e]8;;\e\\ after"))
   (def d (vt/diff (snap "") s))
-  (is (string/find "\e]8;;https://example.com\e\\\e[0mlink" d))
+  (is (string/find "\e]8;;https://example.com\e\\link" d))
   ; The link is closed after its cells and at the end of the frame.
   (is (string/find "link\e]8;;\e\\" d)))
 
@@ -114,6 +139,56 @@
   (def d (vt/diff (snap "\e[?12h\e[?1004h") (snap "")))
   (each part ["\e[?12l" "\e[?1004l"]
     (is (string/find part d) part)))
+
+(deftest typing-sends-the-change
+  (def d (last-diff 20 5 "$ ec" "h"))
+  (is (nil? (string/find "\e[2J" d)))
+  (is (string/has-prefix? "\e]8;;\e\\\e[0m\e[?6l\e[?7l\e[1;5Hh" d)))
+
+(deftest erasing-a-row
+  (def d (last-diff 20 5 "one\r\ntwo\r\nthree" "\e[2;1H\e[2K"))
+  (is (string/find "\e[2H\e[K" d))
+  (is (nil? (string/find "one" d)))
+  (check-diffs 20 5 "one\r\ntwo\r\nthree" "\e[2;1H\e[2K" "\e[44m\e[K\e[0m"))
+
+(deftest scrolling-up
+  (def lines "line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4")
+  (def d (last-diff 20 5 lines "\r\nline 5"))
+  (is (string/find "\e[1;5r\e[1H\e[1M\e[r" d))
+  (is (nil? (string/find "line 1" d)))
+  (check-diffs 20 5 lines "\r\nline 5" "\r\nline 6\r\nline 7" "\r\n\r\n\r\n\r\n\r\n"))
+
+(deftest scrolling-down
+  (def lines "line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4")
+  (def d (last-diff 20 5 lines "\e[H\eMtop"))
+  (is (string/find "\e[1;5r\e[1H\e[1L\e[r" d))
+  (check-diffs 20 5 lines "\e[H\eMtop" "\e[H\e[2Lmore"))
+
+(deftest scrolling-a-region
+  ; A pager or editor with a status line that stays put.
+  (def setup (string "\e[5;1H\e[7mstatus\e[0m\e[1;4r\e[1;1H"
+                     "line 0\r\nline 1\r\nline 2\r\nline 3"))
+  (def d (last-diff 20 5 setup "\r\nline 4"))
+  (is (string/find "\e[1;4r\e[1H\e[1M\e[r" d))
+  (is (nil? (string/find "status" d)))
+  (check-diffs 20 5 setup "\r\nline 4" "\e[4H\r\nline 5\r\nline 6" "\e[r\e[5Hplain"))
+
+(deftest wide-characters
+  (check-diffs 20 5 "日本語" "\e[1;2Hx" "\e[1;4Hyz" "\e[1;1H語語" "\e[1;19H日" "\e[1;20Hq"))
+
+(deftest links-across-diffs
+  ; A link without an ID that grows is sent whole, so it stays one link.
+  (check-diffs 20 5 "\e]8;;https://a.test\e\\abc" "def\e]8;;\e\\ ghi"
+               "\e]8;id=x;https://b.test\e\\xy\e]8;;\e\\" "\e[1;12H\e]8;id=x;https://b.test\e\\Q\e]8;;\e\\"
+               "\e[2J\e[3H\e]8;;https://c.test\e\\0123456789012345678901234\e]8;;\e\\"))
+
+(deftest styles-across-diffs
+  (check-diffs 20 5 "\e[1;31mred\e[0m plain \e[44mblue" "\e[1;2H\e[32mG\e[1;10H\e[0mX"
+               "\e[3;1H\e[45m\e[2K\e[0m" "\e[3;5H\e[4:3mcurly\e[0m" "\e[1;1H\e[2K"))
+
+(deftest mixed-changes
+  (check-diffs 20 5 "a\r\nb\r\nc\r\nd\r\ne" "\r\nf\e[1;1HA" "\e[3;1H\e[1Mzz"
+               "\e[2;3r\e[3;1H\r\n\r\n\e[r" "\e[?1049hfull\e[2;2Hscreen" "\e[?1049l"))
 
 (deftest alternate-screen-not-sent
   (def d (vt/diff (snap "") (snap "\e[?1049hx")))

@@ -13,8 +13,9 @@
 //! screen are `=`, so the transport can tell when nothing changed.
 //!
 //! `vt/diff` returns the bytes that turn the client's screen from one
-//! snapshot into another. For now that is a full repaint: clear, then every
-//! row with its styles and links, then the title, the modes and the cursor.
+//! snapshot into another: the shortest of a full repaint, the changed cells,
+//! and a scroll followed by the changed cells. Then come the title if it
+//! changed, every mode, and the cursor.
 //!
 //! A snapshot records what is visible, not how it was written. A space and
 //! an empty cell are the same, as are a cell erased with a background colour
@@ -198,6 +199,11 @@ const LinkId = union(enum) {
 const Link = struct {
     uri: []const u8,
     id: LinkId,
+    /// The terminal's own number for a link without an ID, or 0. Unlike
+    /// `id`, it does not depend on the rest of the screen, so the diff uses
+    /// it to tell whether a link in one snapshot is the same as one in
+    /// another snapshot of the same terminal.
+    raw: u32 = 0,
 };
 
 /// The modes the client needs, as set or reset.
@@ -308,6 +314,7 @@ const Builder = struct {
                     try b.links.append(b.arena, .{
                         .uri = try b.arena.dupe(u8, uri),
                         .id = .{ .implicit = @intCast(b.implicit_index.count()) },
+                        .raw = @intCast(n),
                     });
                 }
                 return gop.value_ptr.* + 1;
@@ -767,13 +774,57 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
     if (pen != null) try w.writeAll("\x1b[0m");
 }
 
-/// Writes the bytes that turn the client's screen from `old` into `new`.
-fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Error!void {
-    // From any pen and modes our own frames leave: no link, the default
-    // pen, absolute positions and no wrapping while painting.
-    try w.writeAll(link_close ++ "\x1b[0m\x1b[?6l\x1b[?7l\x1b[H\x1b[2J");
-    try writeRows(w, new_);
+/// What a diff body can fail with.
+const DiffError = Writer.Error || std.mem.Allocator.Error;
 
+/// Starts every frame from any pen and modes our own frames leave: no link,
+/// the default pen, absolute positions and no wrapping while painting.
+const frame_start = link_close ++ "\x1b[0m\x1b[?6l\x1b[?7l";
+
+/// Writes the bytes that turn the client's screen from `old` into `new`.
+///
+/// When the sizes match, this is the shortest of three bodies: a full
+/// repaint, the changed cells, and a scroll followed by the cells it leaves
+/// changed. A resize always gets a full repaint, because the client may
+/// reflow its screen as it resizes.
+fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!void {
+    var best: std.Io.Writer.Allocating = .init(allocator);
+    defer best.deinit();
+    try best.writer.writeAll("\x1b[H\x1b[2J");
+    try writeRows(&best.writer, new_);
+
+    if (old.cols == new_.cols and old.rows == new_.rows) {
+        const n = @as(usize, new_.cols) * new_.rows;
+        const paint = try allocator.alloc(bool, n);
+        defer allocator.free(paint);
+        const src = try allocator.alloc(?u16, new_.rows);
+        defer allocator.free(src);
+
+        var body: std.Io.Writer.Allocating = .init(allocator);
+        defer body.deinit();
+
+        for (src, 0..) |*r, y| r.* = @intCast(y);
+        try markChanges(paint, old, new_, src);
+        try writeChanges(&body.writer, new_, paint);
+        if (body.written().len < best.written().len) std.mem.swap(std.Io.Writer.Allocating, &best, &body);
+
+        if (findScroll(old, new_)) |scroll| {
+            body.clearRetainingCapacity();
+            scroll.apply(src);
+            try markChanges(paint, old, new_, src);
+            try scroll.write(&body.writer);
+            try writeChanges(&body.writer, new_, paint);
+            if (body.written().len < best.written().len) std.mem.swap(std.Io.Writer.Allocating, &best, &body);
+        }
+    }
+
+    try w.writeAll(frame_start);
+    try w.writeAll(best.written());
+    try writeTail(w, old, new_);
+}
+
+/// Writes the title if it changed, then the modes and the cursor.
+fn writeTail(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Error!void {
     if (!std.mem.eql(u8, old.title, new_.title)) {
         try w.writeAll("\x1b]0;");
         try writeClean(w, new_.title);
@@ -821,11 +872,325 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Err
     try w.print("\x1b[{d};{d}H", .{ new_.cursor_y + 1, new_.cursor_x + 1 });
 }
 
+// --------------------------------------------------------------------------
+// Comparing cells across snapshots
+// --------------------------------------------------------------------------
+
+fn styleBits(s: *const Snapshot, c: Cell) u128 {
+    return @bitCast(s.styles[c.style]);
+}
+
+fn extraOf(s: *const Snapshot, c: Cell) []const u21 {
+    return s.extra[c.extra_start..][0..c.extra_len];
+}
+
+/// Returns whether link `la` of `a` is link `lb` of `b`. A link without an
+/// ID is compared by the terminal's own number, so the two snapshots must
+/// come from the same terminal for the answer to mean anything.
+fn linkEql(a: *const Snapshot, la: u16, b: *const Snapshot, lb: u16) bool {
+    if (la == 0 or lb == 0) return la == lb;
+    const x = a.links[la - 1];
+    const y = b.links[lb - 1];
+    if (!std.mem.eql(u8, x.uri, y.uri)) return false;
+    return switch (x.id) {
+        .explicit => |id| y.id == .explicit and std.mem.eql(u8, id, y.id.explicit),
+        .implicit => y.id == .implicit and x.raw == y.raw,
+    };
+}
+
+fn cellEql(a: *const Snapshot, ca: Cell, b: *const Snapshot, cb: Cell) bool {
+    return ca.cp == cb.cp and ca.wide == cb.wide and ca.tail == cb.tail and
+        styleBits(a, ca) == styleBits(b, cb) and
+        std.mem.eql(u21, extraOf(a, ca), extraOf(b, cb)) and
+        linkEql(a, ca.link, b, cb.link);
+}
+
+/// Returns whether `c` is what an erase with the default pen leaves.
+fn isBlank(s: *const Snapshot, c: Cell) bool {
+    return c.cp == 0 and !c.wide and !c.tail and c.extra_len == 0 and c.link == 0 and styleBits(s, c) == 0;
+}
+
+fn rowOf(s: *const Snapshot, y: usize) []const Cell {
+    return s.cells[y * s.cols ..][0..s.cols];
+}
+
+fn rowEql(a: *const Snapshot, ay: usize, b: *const Snapshot, by: usize) bool {
+    for (rowOf(a, ay), rowOf(b, by)) |ca, cb| if (!cellEql(a, ca, b, cb)) return false;
+    return true;
+}
+
+fn rowBlank(s: *const Snapshot, y: usize) bool {
+    for (rowOf(s, y)) |c| if (!isBlank(s, c)) return false;
+    return true;
+}
+
+/// Returns a hash of row `y` that agrees with `rowEql`.
+fn rowHash(s: *const Snapshot, y: usize) u64 {
+    var h: Hasher = .{ .h = .init(0) };
+    for (rowOf(s, y)) |c| {
+        h.int(c.cp);
+        h.int(@as(u2, @intFromBool(c.wide)) | @as(u2, @intFromBool(c.tail)) << 1);
+        h.int(styleBits(s, c));
+        h.int(c.extra_len);
+        for (extraOf(s, c)) |cp| h.int(cp);
+        if (c.link != 0) {
+            const l = s.links[c.link - 1];
+            h.bytes(l.uri);
+            switch (l.id) {
+                .explicit => |id| h.bytes(id),
+                .implicit => h.int(l.raw),
+            }
+        }
+    }
+    return h.h.final();
+}
+
+// --------------------------------------------------------------------------
+// Changed cells
+// --------------------------------------------------------------------------
+
+/// Returns the cell the client shows at column `x` of a row that holds row
+/// `src` of `old`, or a blank row if `src` is null.
+fn oldCell(old: *const Snapshot, src: ?u16, x: usize) ?Cell {
+    const r = src orelse return null;
+    return rowOf(old, r)[x];
+}
+
+/// Marks in `paint` the cells of `new` that must be written to a client
+/// whose row `y` shows row `src[y]` of `old` (or a blank row if null).
+///
+/// Besides the cells that differ, a wide character is written whole, in
+/// `old` or `new`, since writing over half of one erases the other half. And
+/// a link without an ID is written whole once any of its cells is, since the
+/// client gives each link it opens a number of its own: a link written in
+/// two parts would be two links.
+fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: []const ?u16) std.mem.Allocator.Error!void {
+    const cols: usize = new_.cols;
+    for (0..new_.rows) |y| {
+        const row = rowOf(new_, y);
+        for (paint[y * cols ..][0..cols], row, 0..) |*p, c, x| {
+            p.* = if (oldCell(old, src[y], x)) |o| !cellEql(old, o, new_, c) else !isBlank(new_, c);
+        }
+    }
+
+    var groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer groups.deinit(allocator);
+    while (true) {
+        for (0..new_.rows) |y| {
+            const row = rowOf(new_, y);
+            const marks = paint[y * cols ..][0..cols];
+            for (0..cols - 1) |x| {
+                if (!marks[x]) continue;
+                const o = oldCell(old, src[y], x);
+                if (row[x].wide or (o != null and o.?.wide)) marks[x + 1] = true;
+            }
+            var x = cols - 1;
+            while (x > 0) : (x -= 1) {
+                if (!marks[x]) continue;
+                const o = oldCell(old, src[y], x);
+                if (row[x].tail or (o != null and o.?.tail)) marks[x - 1] = true;
+            }
+        }
+
+        for (paint, new_.cells) |p, c| {
+            if (!p or c.link == 0) continue;
+            const l = new_.links[c.link - 1];
+            if (l.id == .implicit) try groups.put(allocator, l.raw, {});
+        }
+        if (groups.count() == 0) return;
+        var grew = false;
+        for (paint, new_.cells) |*p, c| {
+            if (p.* or c.link == 0) continue;
+            const l = new_.links[c.link - 1];
+            if (l.id == .implicit and groups.contains(l.raw)) {
+                p.* = true;
+                grew = true;
+            }
+        }
+        if (!grew) return;
+    }
+}
+
+/// The most unchanged cells written over rather than moved past, when that
+/// needs no change of pen or link.
+const max_gap = 4;
+
+/// Writes the cells of `new` marked in `paint`.
+///
+/// Each row's marked cells past its last non-blank one are erased to the end
+/// of the row instead. A link stays open across the cells skipped between
+/// two that have it, so it remains one link on the client.
+fn writeChanges(w: *Writer, new_: *const Snapshot, paint: []const bool) Writer.Error!void {
+    const cols: usize = new_.cols;
+    var pen: u128 = 0;
+    var link: u16 = 0;
+    // Where the client's cursor is, when known.
+    var cur_y: ?usize = null;
+    var cur_x: ?usize = null;
+    for (0..new_.rows) |y| {
+        const row = rowOf(new_, y);
+        const marks = paint[y * cols ..][0..cols];
+        var end: usize = cols;
+        while (end > 0 and isBlank(new_, row[end - 1])) end -= 1;
+        var x: usize = 0;
+        while (x < cols) {
+            if (!marks[x]) {
+                x += 1;
+                continue;
+            }
+            // Move to x, or write the cells in between when that is shorter.
+            const gap = if (cur_y == y and cur_x != null and cur_x.? < x and x - cur_x.? <= max_gap)
+                gapLink(new_, row[cur_x.?..x], pen, link, row[x].link)
+            else
+                null;
+            if (gap) |gap_link| {
+                if (gap_link != link) try w.writeAll(link_close);
+                link = gap_link;
+                for (row[cur_x.?..x]) |c| if (!c.tail) try writeCell(w, new_, c);
+            } else if (cur_y == y and cur_x == x) {
+                // Already there.
+            } else if (cur_y == y) {
+                try w.print("\x1b[{d}G", .{x + 1});
+            } else if (x == 0) {
+                try w.print("\x1b[{d}H", .{y + 1});
+            } else {
+                try w.print("\x1b[{d};{d}H", .{ y + 1, x + 1 });
+            }
+            cur_y = y;
+            cur_x = x;
+
+            if (x >= end) {
+                if (link != 0) try w.writeAll(link_close);
+                link = 0;
+                if (pen != 0) try w.writeAll("\x1b[0m");
+                pen = 0;
+                try w.writeAll("\x1b[K");
+                break;
+            }
+
+            const c = row[x];
+            if (c.link != link) {
+                if (link != 0) try w.writeAll(link_close);
+                if (c.link != 0) try writeLinkOpen(w, new_.links[c.link - 1]);
+                link = c.link;
+            }
+            if (styleBits(new_, c) != pen) {
+                try writeStyle(w, new_.styles[c.style]);
+                pen = styleBits(new_, c);
+            }
+            try writeCell(w, new_, c);
+            x += if (c.wide) 2 else 1;
+            // Writing the last column leaves the cursor there, not past it.
+            cur_x = if (x < cols) x else null;
+        }
+    }
+    if (link != 0) try w.writeAll(link_close);
+    if (pen != 0) try w.writeAll("\x1b[0m");
+}
+
+/// Returns the link to write the unchanged `cells` with, if they can be
+/// written with the current pen and either the current link or none. Closing
+/// the link is allowed only if the next cell written, `next_link`, would
+/// close it anyway, so a link is not split in two.
+fn gapLink(s: *const Snapshot, cells: []const Cell, pen: u128, link: u16, next_link: u16) ?u16 {
+    const gap_link = cells[0].link;
+    if (gap_link != link and !(gap_link == 0 and next_link != link)) return null;
+    for (cells) |c| if (c.link != gap_link or styleBits(s, c) != pen) return null;
+    return gap_link;
+}
+
+// --------------------------------------------------------------------------
+// Scrolling
+// --------------------------------------------------------------------------
+
+/// Rows `top` to `bottom` moved up (or down) by `n`, with blank rows coming
+/// in at the other end.
+const Scroll = struct {
+    top: u16,
+    bottom: u16,
+    n: u16,
+    up: bool,
+
+    /// Sets `src` to the rows of the old screen the client shows after the
+    /// scroll.
+    fn apply(s: Scroll, src: []?u16) void {
+        for (src, 0..) |*r, y| r.* = @intCast(y);
+        var y: usize = s.top;
+        while (y <= s.bottom) : (y += 1) {
+            if (s.up) {
+                src[y] = if (y + s.n <= s.bottom) @intCast(y + s.n) else null;
+            } else {
+                src[y] = if (y >= s.top + s.n) @intCast(y - s.n) else null;
+            }
+        }
+    }
+
+    /// Deletes (or inserts) lines at the top of a scrolling region, which
+    /// every terminal does, then resets the region.
+    fn write(s: Scroll, w: *Writer) Writer.Error!void {
+        try w.print("\x1b[{d};{d}r\x1b[{d}H\x1b[{d}{c}\x1b[r", .{
+            s.top + 1, s.bottom + 1, s.top + 1, s.n, @as(u8, if (s.up) 'M' else 'L'),
+        });
+    }
+};
+
+/// Returns the scroll that leaves the most non-blank rows of `new` that the
+/// client already has in place, or null if none does.
+///
+/// It looks for the longest run of rows each `n` rows below (or above) where
+/// it was in `old`. The run fixes the region: it ends `n` rows past the run.
+fn findScroll(old: *const Snapshot, new_: *const Snapshot) ?Scroll {
+    const rows: usize = new_.rows;
+    if (rows < 2) return null;
+    var old_hash: [1024]u64 = undefined;
+    var new_hash: [1024]u64 = undefined;
+    if (rows > old_hash.len) return null;
+    for (0..rows) |y| {
+        old_hash[y] = rowHash(old, y);
+        new_hash[y] = rowHash(new_, y);
+    }
+
+    var best: ?Scroll = null;
+    var best_score: usize = 0;
+    for (1..rows) |n| {
+        for ([_]bool{ true, false }) |up| {
+            // New row y is old row y + n (up) or y - n (down).
+            const first: usize = if (up) 0 else n;
+            const last: usize = if (up) rows - n else rows;
+            var run_start: usize = first;
+            var score: usize = 0;
+            var y = first;
+            while (y <= last) : (y += 1) {
+                const matches = y < last and blk: {
+                    const oy = if (up) y + n else y - n;
+                    break :blk new_hash[y] == old_hash[oy] and rowEql(old, oy, new_, y);
+                };
+                if (matches) {
+                    if (!rowBlank(new_, y) and !(new_hash[y] == old_hash[y] and rowEql(old, y, new_, y))) score += 1;
+                    continue;
+                }
+                if (score > best_score and y > run_start) {
+                    best_score = score;
+                    best = if (up)
+                        .{ .top = @intCast(run_start), .bottom = @intCast(y - 1 + n), .n = @intCast(n), .up = true }
+                    else
+                        .{ .top = @intCast(run_start - n), .bottom = @intCast(y - 1), .n = @intCast(n), .up = false };
+                }
+                run_start = y + 1;
+                score = 0;
+            }
+        }
+    }
+    return best;
+}
+
 /// Returns the bytes that turn the client's screen from `old` into `new`, as
 /// a string, or an empty string if they show the same thing. Implements
 /// `(vt/diff old new)`.
 ///
-/// The client must have the size of `new` before it applies them.
+/// The client must show `old` exactly, and have the size of `new`, before it
+/// applies them. Links without an ID are matched by the terminal's own
+/// numbers, so `old` and `new` must be snapshots of the same terminal.
 ///
 /// This function raises if memory runs out.
 fn diff(argv: []wattle.Value) wattle.Error!wattle.Value {

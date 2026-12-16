@@ -27,8 +27,11 @@
   {:conn (net/connect "127.0.0.1" (string port) :datagram) :result result})
 
 ; A client: its own emulator, the server state it has, and its own states.
+; :states holds, for each server state, the events that build it from a
+; blank screen, since a diff applies to the state it is from.
 (defn- new-client [conn]
-  !{:conn conn :vt (vt/new 80 24) :server-num 0 :seq 0 :num 0 :events ![]})
+  !{:conn conn :vt (vt/new 80 24) :server-num 0 :states !{0 []} :seq 0 :num 0
+    :events ![]})
 
 ; Sends the client's newest state, after adding events to it if given. Each
 ; diff is from state 0, so it carries every event so far.
@@ -46,11 +49,16 @@
 
 (defn- apply! [c inst]
   (def num (inst :new-num))
-  (when (or (= num :shutdown) (> num (c :server-num)))
-    (each e (inst :events)
+  (def base (get (c :states) (inst :old-num)))
+  (when (and base (or (= num :shutdown) (> num (c :server-num))))
+    (def events (array/concat! ![] base (inst :events)))
+    (def t (vt/new 80 24))
+    (each e events
       (case (e :type)
-        :resize (vt/resize (c :vt) (e :width) (e :height))
-        :hostbytes (vt/feed (c :vt) (e :bytes))))
+        :resize (vt/resize t (e :width) (e :height))
+        :hostbytes (vt/feed t (e :bytes))))
+    (put! (c :states) num events)
+    (put! c :vt t)
     (put! c :server-num num)))
 
 ; Receives the server's datagrams and applies them until (done? c) holds,

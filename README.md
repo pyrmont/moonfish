@@ -1,0 +1,39 @@
+# Moonfish
+
+Moonfish is a [Mosh][] server that passes OSC 8 hyperlinks through to the
+client. It provides `moonfish`, a replacement for Mosh's `mosh-server`,
+written in the [Wattle][] programming language with native modules in
+Zig. It works with stock `mosh-client` and with other Mosh clients.
+
+[Mosh]: https://mosh.org
+[Wattle]: https://github.com/pyrmont/wattle
+
+Moonfish is in development and does not run sessions yet.
+
+## Building
+
+Building requires [Wattle][] and Zig 0.17.1:
+
+```console
+$ wattle build exe
+```
+
+The executable is written to `zig-out/bin/moonfish`. To build for a Linux
+host, pass a target, which links the executable statically:
+
+```console
+$ wattle build exe -t x86_64-linux-musl
+```
+
+## Testing
+
+```console
+$ wattle build exe
+$ wattle test
+```
+
+## Licence
+
+Moonfish is licensed under the MIT Licence. See [LICENSE][] for more details.
+
+[LICENSE]: LICENSE

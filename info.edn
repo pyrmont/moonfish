@@ -1,0 +1,20 @@
+{:name "moonfish"
+ :group "net.inqk"
+ :version "DEVEL"
+ :description "A Mosh server that passes OSC 8 hyperlinks through"
+ :author "Michael Camilleri"
+ :license "MIT"
+ :url "https://github.com/pyrmont/moonfish"
+ :pkgs [{:name "ghostty"
+         :url "https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz"
+         :hash "ghostty-1.4.1-dev-5UdBC6pyWwE3CxH7xzVwS5nlqRIJPdlJDMjbbByB7orq"
+         :args {:simd false :app-runtime :none}}]
+ :exes [{:type :native :name "moonfish" :entry "lib/cli.wattle"}]
+ :libs [{:type :native :name "pty" :root "src/pty.zig" :for ["moonfish"]}
+        {:type :native :name "ocb" :root "src/ocb.zig" :for ["moonfish"]}
+        {:type :native :name "zlib" :root "src/zlib.zig" :for ["moonfish"]}
+        {:type :native
+         :name "vt"
+         :root "src/vt.zig"
+         :for ["moonfish"]
+         :imports [{:pkg "ghostty" :module "ghostty-vt"}]}]}

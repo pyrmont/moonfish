@@ -1,0 +1,32 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests run the executable that `wattle build exe` writes, so build it
+; first and run from the project root.
+(def- exe "zig-out/bin/moonfish")
+
+(unless (= :file (os/stat exe :mode))
+  (error (string "cannot find " exe " (run `wattle build exe` from the project root)")))
+
+; Each run reads standard input from /dev/null, so a run cannot wait for input
+; when the tests run in a terminal.
+(defn- run [& args]
+  (with [null (file/open "/dev/null" :r)]
+    (def env {"PATH" (os/getenv "PATH")
+              :in null :out :pipe :err :pipe})
+    (def proc (os/spawn [exe |args] :pe env))
+    (def out (:read (proc :out) :all))
+    (def err (:read (proc :err) :all))
+    [(os/proc-wait proc) out err]))
+
+(deftest cli-version
+  (def [exit-code out err] (run "--version"))
+  (is (== 0 exit-code))
+  (is (string/has-prefix? "DEVEL" out))
+  (is (nil? err)))
+
+(deftest cli-unimplemented
+  (def [exit-code out err] (run "new"))
+  (is (== 1 exit-code))
+  (is (== "moonfish: not implemented yet\n" err)))
+
+(run-tests!)

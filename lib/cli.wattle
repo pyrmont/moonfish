@@ -1,0 +1,19 @@
+(import pty)
+(import ocb)
+(import zlib)
+(import vt)
+(import ./version)
+
+(defn- run
+  """
+  Runs moonfish with args, the command-line arguments after the program
+  name, and returns the exit status. Only --version is handled so far.
+  """
+  [args]
+  (case (get args 0)
+    "--version" (do (print version/value) 0)
+    (error "not implemented yet")))
+
+(defn main [_ & args]
+  (def status (try (run args) ([e] (eprint "moonfish: " e) 1)))
+  (os/exit status))

@@ -1,0 +1,70 @@
+; Mosh datagrams.
+;
+; A datagram is an 8-byte big-endian sequence number, whose top bit is set for
+; a datagram from the server to the client, followed by the AES-128-OCB
+; ciphertext of the plaintext and its 16-byte tag. The nonce is 4 zero bytes
+; and the 8 bytes of the sequence number, direction bit included.
+;
+; The plaintext is a 16-bit timestamp, a 16-bit timestamp reply (0xffff for
+; none), then the payload, which is a fragment.
+;
+; A packet is a map with :direction (:to-client or :to-server), :seq,
+; :timestamp, :timestamp-reply (nil for none) and :payload.
+
+(import ocb)
+(import ./bytes)
+
+(def overhead
+  "The bytes a datagram adds to its payload: sequence number, timestamps and
+  tag."
+  (+ 8 4 16))
+
+(def- no-reply 0xffff)
+
+(defn timestamp
+  "Returns the 16-bit timestamp of ms, a time in milliseconds."
+  [ms]
+  (% (math/floor ms) 65536))
+
+(defn- seq-bytes
+  "Returns the 8 bytes of seq with the direction bit set for :to-client."
+  [direction seq]
+  (def buf (bytes/push-uint! !"" 8 seq))
+  (case direction
+    :to-client (put! buf 0 (+ 128 (get buf 0)))
+    :to-server nil
+    (errorf "unknown direction %q" direction))
+  (string buf))
+
+(defn seal
+  """
+  Returns the datagram for pkt, a packet map, encrypted under key, a 16-byte
+  string.
+  """
+  [key pkt]
+  (def head (seq-bytes (get pkt :direction) (get pkt :seq)))
+  (def plain !"")
+  (bytes/push-uint! plain 2 (get pkt :timestamp))
+  (bytes/push-uint! plain 2 (get pkt :timestamp-reply no-reply))
+  (buffer/push! plain (get pkt :payload))
+  (string head (ocb/encrypt key (string "\0\0\0\0" head) plain)))
+
+(defn open
+  """
+  Returns the packet map of datagram, decrypted under key, or nil if the
+  datagram is too short, does not authenticate, or has a sequence number
+  above 2^53 - 1.
+  """
+  [key datagram]
+  (when (>= (length datagram) overhead)
+    (def head (string/slice datagram 0 8))
+    (when-let [plain (ocb/decrypt key (string "\0\0\0\0" head) (string/slice datagram 8))
+               seq (bytes/read-uint (string (string/from-bytes (% (get head 0) 128))
+                                            (string/slice head 1))
+                                    0 8)]
+      (def reply (bytes/read-uint plain 2 2))
+      {:direction (if (>= (get head 0) 128) :to-client :to-server)
+       :seq seq
+       :timestamp (bytes/read-uint plain 0 2)
+       :timestamp-reply (if (= no-reply reply) nil reply)
+       :payload (string/slice plain 4)})))

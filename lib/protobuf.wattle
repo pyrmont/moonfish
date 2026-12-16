@@ -8,9 +8,11 @@
 ; it is decoded to and encoded from the keyword :shutdown. Any other varint above
 ; 2^53 - 1 raises an error.
 
+(import ./bytes)
+
 (def max-safe
   "The largest integer that a varint decodes to as a number."
-  (- (math/pow 2 53) 1))
+  bytes/max-safe)
 
 (def- shutdown-bytes
   "UINT64_MAX as a varint: nine bytes of 0xff, then 0x01."

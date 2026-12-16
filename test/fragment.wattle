@@ -1,0 +1,80 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native modules from the shared libraries that
+; `wattle build lib` writes, so build them first and run from the project
+; root.
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+(module/add-native "zlib" (require "../zig-out/lib/libzlib"))
+
+(import zlib)
+(import ../lib/fragment)
+(import ../lib/packet)
+(import ../res/helpers/fixtures)
+
+(def- moshi (fixtures/moshi))
+
+(deftest moshi-split
+  (is (== [(moshi :fragment_0) (moshi :fragment_1) (moshi :fragment_2)]
+          (fragment/split 3 (moshi :fragments_input) 100)))
+  (is (== [(moshi :fragment_empty)] (fragment/split 0 "" 100))))
+
+(deftest split-exact-multiple
+  (def frags (fragment/split 1 (string/repeat "x" 200) 100))
+  (is (== 2 (length frags)))
+  (is (== {:id 1 :num 1 :final? true :chunk (string/repeat "x" 100)}
+          (fragment/parse (get frags 1)))))
+
+(deftest split-refusals
+  (is (thrown? (fragment/split 1 "abc" 0)))
+  (is (thrown? (fragment/split 1 (string/repeat "x" (+ 1 fragment/max-fragments)) 1))))
+
+(deftest parse
+  (is (== {:id 3 :num 2 :final? true :chunk (string/slice (moshi :fragments_input) 200)}
+          (fragment/parse (moshi :fragment_2))))
+  (is (nil? (fragment/parse "short"))))
+
+(defn- assemble [frags]
+  (def asm (fragment/assembler))
+  (map #(fragment/add! asm (fragment/parse $)) frags))
+
+(deftest assemble-in-order
+  (def input (moshi :fragments_input))
+  (is (== [nil nil input]
+          (assemble [(moshi :fragment_0) (moshi :fragment_1) (moshi :fragment_2)]))))
+
+(deftest assemble-out-of-order-with-repeats
+  (def input (moshi :fragments_input))
+  (is (== [nil nil nil input nil]
+          (assemble [(moshi :fragment_2) (moshi :fragment_0) (moshi :fragment_2)
+                     (moshi :fragment_1) (moshi :fragment_0)]))))
+
+(deftest assemble-new-id-drops-old
+  ; The first fragment of ID 3 is dropped when ID 4 starts, so ID 3 never
+  ; completes; ID 4 does.
+  (def [a b] (fragment/split 4 "abcdef" 3))
+  (is (== [nil nil "abcdef" nil nil]
+          (assemble [(moshi :fragment_0) a b (moshi :fragment_1) (moshi :fragment_2)]))))
+
+(deftest assemble-empty
+  (is (== [""] (assemble [(moshi :fragment_empty)]))))
+
+; Every datagram of the mosh-server 1.4.0 session carries one final fragment
+; whose chunk decompresses to the instruction the capture records.
+(deftest mosh-server-session
+  (def session (fixtures/session))
+  (each d (session :datagrams)
+    (def h (d :header))
+    (def frag (fragment/parse (get (packet/open (session :key) (d :datagram)) :payload)))
+    (is (== (h :frag-id) (frag :id)))
+    (is (== (h :frag-num) (frag :num)))
+    (is (== (h :final?) (frag :final?)))
+    (is (== (d :instruction) (zlib/decompress (frag :chunk))))))
+
+(deftest moshi-exchange
+  (def pkt (packet/open (moshi :key) (moshi :xchg_3_server_hi_datagram)))
+  (def frag (fragment/parse (pkt :payload)))
+  (is (== 0 (frag :id)))
+  (is (frag :final?))
+  (is (== (moshi :xchg_3_server_instruction) (zlib/decompress (frag :chunk)))))
+
+(run-tests!)

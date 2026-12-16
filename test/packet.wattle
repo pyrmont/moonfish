@@ -1,0 +1,74 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native modules from the shared libraries that
+; `wattle build lib` writes, so build them first and run from the project
+; root.
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+
+(import ../lib/packet)
+(import ../res/helpers/hex)
+(import ../res/helpers/fixtures)
+
+(def- moshi (fixtures/moshi))
+(def- key (moshi :key))
+
+(deftest timestamp
+  (is (== 0 (packet/timestamp 0)))
+  (is (== 65535 (packet/timestamp 65535.9)))
+  (is (== 4 (packet/timestamp 65540))))
+
+(deftest moshi-datagrams
+  (each [name direction] [[:packet_to_client_datagram :to-client]
+                          [:packet_to_server_datagram :to-server]]
+    (def pkt {:direction direction :seq 7 :timestamp 0x1234
+              :timestamp-reply nil :payload "hello"})
+    (is (== (moshi name) (packet/seal key pkt)))
+    (is (== pkt (packet/open key (moshi name))))))
+
+(deftest moshi-server-datagram
+  ; Moshi's hand-written server datagram from its exchange test.
+  (def pkt (packet/open key (moshi :xchg_3_server_hi_datagram)))
+  (is (== :to-client (pkt :direction)))
+  (is (== 0 (pkt :seq)))
+  (is (== 25 (pkt :timestamp)))
+  (is (== 20 (pkt :timestamp-reply))))
+
+(deftest large-sequence-number
+  (def pkt {:direction :to-client :seq (- (math/pow 2 53) 1) :timestamp 1
+            :timestamp-reply 2 :payload ""})
+  (is (== pkt (packet/open key (packet/seal key pkt)))))
+
+(deftest open-refusals
+  (def datagram (moshi :packet_to_server_datagram))
+  ; Too short, tampered, under the wrong key.
+  (is (nil? (packet/open key (string/slice datagram 0 27))))
+  (def tampered (buffer datagram))
+  (put! tampered 20 (bxor 1 (get tampered 20)))
+  (is (nil? (packet/open key tampered)))
+  (is (nil? (packet/open (string/repeat "k" 16) datagram)))
+  ; Flipping the direction bit changes the nonce, so it does not
+  ; authenticate either.
+  (def flipped (buffer datagram))
+  (put! flipped 0 128)
+  (is (nil? (packet/open key flipped))))
+
+(deftest seal-refusals
+  (is (thrown? (packet/seal key {:direction :sideways :seq 0 :timestamp 0 :payload ""})))
+  (is (thrown? (packet/seal key {:direction :to-client :seq -1 :timestamp 0 :payload ""})))
+  (is (thrown? (packet/seal key {:direction :to-client :seq 0 :timestamp 65536 :payload ""}))))
+
+; Every datagram of the mosh-server 1.4.0 session opens to the fields the
+; capture records, and seals back to the same bytes.
+(deftest mosh-server-session
+  (def session (fixtures/session))
+  (each d (session :datagrams)
+    (def h (d :header))
+    (def pkt (packet/open (session :key) (d :datagram)))
+    (is (== (h :direction) (pkt :direction)))
+    (is (== (h :seq) (pkt :seq)))
+    (is (== (h :timestamp) (pkt :timestamp)))
+    (is (== (h :timestamp-reply) (pkt :timestamp-reply)))
+    (is (== (string/slice (d :plaintext) 4) (pkt :payload)))
+    (is (== (d :datagram) (packet/seal (session :key) pkt)))))
+
+(run-tests!)

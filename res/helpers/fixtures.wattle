@@ -19,19 +19,41 @@
     (put! out (keyword name) (hex/decode value)))
   (freeze out))
 
+(defn- parse-header
+  "Returns the fields of line, a datagram's first comment line, as a map."
+  [line]
+  (def words (string/split " " line))
+  (def kv !{})
+  (each word (slice words 2)
+    (def [k v] (string/split "=" word))
+    (put! kv k v))
+  {:direction (if (= "s2c" (get words 1)) :to-client :to-server)
+   :seq (scan-number (kv "seq"))
+   :timestamp (scan-number (kv "ts"))
+   :timestamp-reply (if (= "none" (kv "ts_reply")) nil (scan-number (kv "ts_reply")))
+   :frag-id (scan-number (kv "frag_id"))
+   :frag-num (scan-number (kv "frag_num"))
+   :final? (= "True" (kv "final"))})
+
 (defn session
   """
   Returns the capture in test/fixtures/mosh-server-1.4.0-session.txt as a map
   with :key, the session key, and :datagrams, a vector of maps, one per
-  datagram, with :datagram, :plaintext and :instruction, each as bytes.
+  datagram, with :datagram, :plaintext and :instruction, each as bytes, and
+  :header, the fields of the datagram's first comment line: :direction,
+  :seq, :timestamp, :timestamp-reply (nil for none), :frag-id, :frag-num and
+  :final?.
   """
   []
   (def out ![])
   (var key nil)
   (var instruction nil)
+  (var header nil)
   (var datagram nil)
   (each line (string/split "\n" (slurp "test/fixtures/mosh-server-1.4.0-session.txt"))
     (cond
+      (or (string/has-prefix? "# c2s " line) (string/has-prefix? "# s2c " line))
+      (set header (parse-header line))
       (string/has-prefix? "#   instruction=" line)
       (set instruction (hex/decode (string/slice line (length "#   instruction="))))
       (string/has-prefix? "key " line)
@@ -41,5 +63,6 @@
       (string/has-prefix? "plaintext " line)
       (array/push! out {:datagram datagram
                         :plaintext (hex/decode (string/slice line 10))
-                        :instruction instruction})))
+                        :instruction instruction
+                        :header header})))
   {:key key :datagrams (vec out)})

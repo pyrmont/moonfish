@@ -1,0 +1,90 @@
+; Mosh fragments.
+;
+; A compressed instruction is sent as one or more fragments, each the payload
+; of one datagram. A fragment is an 8-byte big-endian instruction ID, a
+; 2-byte big-endian fragment number whose top bit marks the last fragment,
+; then a chunk of the compressed instruction.
+;
+; A parsed fragment is a map with :id, :num, :final? and :chunk.
+
+(import ./bytes)
+
+(def header-size
+  "The bytes of a fragment's header."
+  10)
+
+(def max-fragments
+  "The most fragments one instruction may have: the fragment number has 15
+  bits."
+  32768)
+
+(defn split
+  """
+  Returns the fragments of payload, a compressed instruction with the ID id,
+  as a vector of strings, with at most size bytes of payload in each. An
+  empty payload is one final fragment. Raises if payload needs more than
+  `max-fragments` fragments.
+  """
+  [id payload size]
+  (assertf (and (int? size) (> size 0)) "fragment size must be positive, got %q" size)
+  (def total (max 1 (math/ceil (/ (length payload) size))))
+  (assertf (<= total max-fragments) "payload needs %d fragments" total)
+  (def out ![])
+  (for n 0 total
+    (def buf !"")
+    (bytes/push-uint! buf 8 id)
+    (bytes/push-uint! buf 2 (if (= n (- total 1)) (+ n 0x8000) n))
+    (buffer/push! buf (string/slice payload (* n size) (min (length payload) (* (+ n 1) size))))
+    (array/push! out (string buf)))
+  (vec out))
+
+(defn parse
+  """
+  Returns the fragment in bytes as a map, or nil if bytes is shorter than a
+  header or its ID is above 2^53 - 1.
+  """
+  [bytes]
+  (when-let [id (bytes/read-uint bytes 0 8)
+             num (bytes/read-uint bytes 8 2)]
+    {:id id
+     :num (% num 0x8000)
+     :final? (>= num 0x8000)
+     :chunk (string/slice bytes header-size)}))
+
+(defn assembler
+  """
+  Returns a new assembler, which puts the fragments of one instruction back
+  together with `add!`.
+  """
+  []
+  !{:id nil :chunks !{} :last nil :done? false})
+
+(defn add!
+  """
+  Adds frag, a parsed fragment, to asm, an assembler from `assembler`.
+  Returns the instruction's whole payload once its last missing fragment
+  arrives, and nil otherwise.
+
+  A fragment with an ID other than the one being assembled starts that ID
+  afresh, so the fragments of an abandoned instruction are dropped. Fragments
+  of an instruction that is already complete are ignored, as are repeats.
+  """
+  [asm frag]
+  (def id (get frag :id))
+  (unless (= id (get asm :id))
+    (put! asm :id id)
+    (put! asm :chunks !{})
+    (put! asm :last nil)
+    (put! asm :done? false))
+  (unless (get asm :done?)
+    (def chunks (get asm :chunks))
+    (put! chunks (get frag :num) (get frag :chunk))
+    (when (get frag :final?)
+      (put! asm :last (get frag :num)))
+    (def last (get asm :last))
+    (when (and last (every? (map #(has-key? chunks $) (range (+ last 1)))))
+      (put! asm :done? true)
+      (def buf !"")
+      (for n 0 (+ last 1)
+        (buffer/push! buf (get chunks n)))
+      (string buf))))

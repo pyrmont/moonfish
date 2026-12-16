@@ -1,0 +1,37 @@
+; Big-endian unsigned integers in a fixed number of bytes, for the headers of
+; datagrams and fragments. Values are ordinary numbers, so an 8-byte integer
+; must be no larger than 2^53 - 1.
+
+(def max-safe
+  "The largest integer an 8-byte field is read to or written from."
+  (- (math/pow 2 53) 1))
+
+(defn push-uint!
+  """
+  Appends n, a non-negative integer, to buf as a big-endian integer of width
+  bytes. Returns buf. Raises if n does not fit.
+  """
+  [buf width n]
+  (assertf (and (number? n) (= n (math/floor n)) (>= n 0) (<= n max-safe)
+                (< n (math/pow 256 width)))
+           "%q does not fit in %d bytes" n width)
+  (def out (buffer/new-filled width 0))
+  (var rest n)
+  (var i (- width 1))
+  (while (and (>= i 0) (> rest 0))
+    (put! out i (% rest 256))
+    (set rest (math/floor (/ rest 256)))
+    (-- i))
+  (buffer/push! buf out))
+
+(defn read-uint
+  """
+  Returns the big-endian integer of width bytes in bytes at index i, or nil
+  if it is larger than `max-safe` or bytes is too short.
+  """
+  [bytes i width]
+  (when (<= (+ i width) (length bytes))
+    (var n 0)
+    (for j i (+ i width)
+      (set n (+ (* n 256) (get bytes j))))
+    (when (<= n max-safe) n)))

@@ -38,6 +38,7 @@ $ wattle build exe -t x86_64-linux-musl
 
 ```console
 $ wattle build exe
+$ wattle build lib
 $ wattle test
 ```
 

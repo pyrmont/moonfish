@@ -209,7 +209,8 @@ const Modes = packed struct(u16) {
     wraparound: bool = true,
     cursor_visible: bool = true,
     bracketed_paste: bool = false,
-    _padding: u9 = 0,
+    focus_event: bool = false,
+    _padding: u8 = 0,
 };
 
 const CursorShape = enum(u8) { default, block, underline, bar };
@@ -458,6 +459,7 @@ fn fill(s: *Snapshot, term: *Terminal) error{OutOfMemory}!void {
             .wraparound = term.modes.get(.wraparound),
             .cursor_visible = term.modes.get(.cursor_visible),
             .bracketed_paste = term.modes.get(.bracketed_paste),
+            .focus_event = term.modes.get(.focus_event),
         },
         .mouse_event = term.flags.mouse_event,
         .mouse_format = term.flags.mouse_format,
@@ -784,6 +786,7 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Err
     try writeMode(w, 5, m.reverse_colors);
     try writeMode(w, 7, m.wraparound);
     try writeMode(w, 2004, m.bracketed_paste);
+    try writeMode(w, 1004, m.focus_event);
     inline for (.{ 9, 1000, 1002, 1003 }) |mode| try writeMode(w, mode, false);
     switch (new_.mouse_event) {
         .none => {},
@@ -808,6 +811,8 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Err
         .bar => if (blink) 5 else 6,
     };
     try w.print("\x1b[{d} q", .{shape});
+    // The default shape carries no blink, so blink is also sent as mode 12.
+    try writeMode(w, 12, blink);
     // Origin mode moves the cursor home, so it goes before the position.
     // The client's scrolling region is the whole screen, so the position is
     // the same either way.

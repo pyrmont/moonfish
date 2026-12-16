@@ -91,6 +91,7 @@
      "\e]8;;https://a.test\e\\one\e]8;;\e\\ \e]8;;https://b.test\e\\two\e]8;;\e\\"
      "\e[4:3m\e[58:2::10:20:30mcurly\e[0m"
      "\e[?1h\e=\e[?2004h\e[?1002h\e[?1006h\e[?25l\e[5 q\e[3;4H"
+     "\e[?12h\e[?1004h"
      "\e[?1049halternate\e[2;2Hx"
      "0123456789012345678901234567890"])
   (each bytes screens
@@ -104,6 +105,14 @@
 (deftest modes
   (def d (vt/diff (snap "") (snap "\e[?1h\e[?2004h\e[?1000h\e[?1006h")))
   (each part ["\e[?1h" "\e[?2004h" "\e[?1000h" "\e[?1006h"]
+    (is (string/find part d) part)))
+
+(deftest blink-and-focus
+  (def d (vt/diff (snap "") (snap "\e[?12h\e[?1004h")))
+  (each part ["\e[0 q\e[?12h" "\e[?1004h"]
+    (is (string/find part d) part))
+  (def d (vt/diff (snap "\e[?12h\e[?1004h") (snap "")))
+  (each part ["\e[?12l" "\e[?1004l"]
     (is (string/find part d) part)))
 
 (deftest alternate-screen-not-sent

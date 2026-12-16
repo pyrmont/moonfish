@@ -24,9 +24,27 @@
   (is (string/has-prefix? "DEVEL" out))
   (is (nil? err)))
 
-(deftest cli-unimplemented
-  (def [exit-code out err] (run "new"))
+(deftest cli-bad-option
+  (def [exit-code out err] (run "new" "-x"))
   (is (== 1 exit-code))
-  (is (== "moonfish: not implemented yet\n" err)))
+  (is (string/has-prefix? "moonfish new: unrecognized option '-x'" err)))
+
+(deftest cli-new
+  ; The server detaches, so the first process exits once it has printed the
+  ; line a client connects with. The server is then stopped here, as no
+  ; client will come.
+  (def [exit-code out err] (run "new" "-i" "127.0.0.1" "-p" "61400:61499" "--" "/bin/cat"))
+  (is (== 0 exit-code))
+  (is (string/has-prefix? "\nMOSH CONNECT " out))
+  (def [port key] (string/split " " (string/trim (string/slice out 14))))
+  (is (<= 61400 (scan-number port) 61499))
+  (is (== 22 (length key)))
+  (def pid (last (string/split "pid = " err)))
+  (os/execute ["kill" (string/trimr pid "]\n")] :p))
+
+(deftest cli-new-bad-port
+  (def [exit-code out err] (run "new" "-p" "70000"))
+  (is (== 1 exit-code))
+  (is (string/find "invalid port or range: 70000" err)))
 
 (run-tests!)

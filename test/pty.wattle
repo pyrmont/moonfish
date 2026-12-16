@@ -126,21 +126,22 @@
   (def shell (pty/user-shell))
   (is (string/has-prefix? "/" shell)))
 
-(deftest daemonize
-  ; The helper's first process exits as soon as it has forked, and the child
-  ; carries on detached, in a different process, with no terminal.
-  (def out (string (os/cwd) "/tmp/daemon-test-" (os/getpid)))
+(deftest detach
+  ; The helper runs as a child of this process, which leads no session, so
+  ; it can start one. Its output is a pipe, which detaching replaces.
+  (def out (string (os/cwd) "/tmp/detach-test-" (os/getpid)))
   (os/mkdir (string (os/cwd) "/tmp"))
   (when (os/stat out) (os/rm out))
-  (def code (os/execute ["wattle" "res/helpers/daemon.wattle" out] :p))
+  (def code (os/execute ["wattle" "res/helpers/detach.wattle" out] :p))
   (is (== 0 code))
-  (var tries 0)
-  (while (and (nil? (os/stat out)) (< tries 500))
-    (ev/sleep 0.01)
-    (++ tries))
-  (def [parent child tty] (string/split " " (slurp out)))
-  (is (not= parent child))
+  (def [pid tty] (string/split " " (slurp out)))
+  (is (not= (string (os/getpid)) pid))
   (is (== "false" tty))
   (os/rm out))
+
+(deftest executable
+  (def path (pty/executable))
+  (is (string/has-prefix? "/" path))
+  (is (= :file (os/stat path :mode))))
 
 (run-tests!)

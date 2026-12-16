@@ -2,17 +2,188 @@
 (import ocb)
 (import zlib)
 (import vt)
+(import ../deps/gum/args)
+(import ./base64)
+(import ./session)
 (import ./version)
+
+; `moonfish new` takes the arguments of `mosh-server new`, so a Mosh client
+; can be pointed at it with its server command setting.
+;
+; The process the client's SSH session starts does not run the session. It
+; starts a second moonfish process with --serve added, whose standard output
+; is a pipe. That process binds the socket, writes the MOSH CONNECT line to
+; the pipe, detaches and runs the session. The first relays the line and
+; exits, which ends the SSH session. The server is a process of its own
+; rather than a fork because Wattle's event loop does not survive a fork on
+; macOS.
+
+(def- new-config
+  {:help "Start a server and print the port and key a client connects with."
+   :rules [:command    {:help   "The command to run, after --. The default is the user's login shell."
+                        :proxy  "command"
+                        :splat? true}
+           "--ssh"     {:help  "Bind to the address the SSH connection arrived on."
+                        :kind  :flag
+                        :short "s"}
+           "--ip"      {:help  "Bind to this address."
+                        :kind  :single
+                        :proxy "address"
+                        :short "i"}
+           "--port"    {:help  "Bind to this port, or to the first free port in the range low:high."
+                        :kind  :single
+                        :proxy "port"
+                        :short "p"}
+           "--colors"  {:help  "Accepted for compatibility with mosh-server and ignored."
+                        :kind  :single
+                        :proxy "n"
+                        :short "c"}
+           "--locale"  {:help  "Set an environment variable for the command, as NAME=VALUE."
+                        :kind  :multi
+                        :proxy "NAME=VALUE"
+                        :short "l"}
+           "--verbose" {:help  "Accepted for compatibility with mosh-server and ignored."
+                        :kind  :count
+                        :short "v"}
+           "--serve"   {:help  "Run the session in this process. For moonfish's own use."
+                        :kind  :flag
+                        :hide? true}
+           "-------------------------------------------"]})
+
+(def config
+  "The configuration for Argy-Bargy."
+  {:rules ["--version" {:help "Print the version and exit."
+                        :kind :flag}]
+   :subs ["new" new-config]
+   :info {:about "A Mosh server that passes OSC 8 hyperlinks through."}})
+
+(def- default-ports [60001 60999])
+
+(defn- parse-ports
+  "Returns the ports that port, the value of --port, names as [low high]."
+  [port]
+  (def parts (string/split ":" port))
+  (def nums (map scan-number parts))
+  (assertf (and (<= 1 (length nums) 2)
+                (every? (map #(and (int? $) (< 0 $ 65536)) nums))
+                (<= (first nums) (last nums)))
+           "invalid port or range: %s" port)
+  [(first nums) (last nums)])
+
+(defn- bind-address
+  """
+  Returns the address to bind to: --ip if given, the server's address from
+  SSH_CONNECTION with --ssh, and otherwise any IPv4 address.
+  """
+  [opts]
+  (cond
+    (opts "ip") (opts "ip")
+    (opts "ssh")
+    (let [conn (os/getenv "SSH_CONNECTION")
+          fields (when conn (string/split " " conn))]
+      (assertf (and fields (= 4 (length fields))) "--ssh needs SSH_CONNECTION to be set")
+      (get fields 2))
+    "0.0.0.0"))
+
+(defn- bind
+  "Returns [socket port] for the first port from low to high that is free."
+  [host low high]
+  (var found nil)
+  (var port low)
+  (while (and (nil? found) (<= port high))
+    ; Without reuse, so a port another server holds is not shared.
+    (def sock (try (net/listen host (string port) :datagram true) ([_] nil)))
+    (when sock (set found [sock port]))
+    (++ port))
+  (or found (errorf "cannot bind to a port from %d to %d on %s" low high host)))
+
+(defn- shell-env
+  """
+  Returns the environment for the command: the server's, with the
+  NAME=VALUE pairs of locales and TERM set to xterm-256color, as a list of
+  NAME=VALUE strings.
+  """
+  [locales]
+  (def env (os/environ))
+  (each pair locales
+    (def i (string/find "=" pair))
+    (assertf (and i (> i 0)) "invalid environment variable: %s" pair)
+    (put! env (string/slice pair 0 i) (string/slice pair (+ i 1))))
+  (put! env "TERM" "xterm-256color")
+  (vec (map (fn [[k v]] (string k "=" v)) (pairs env))))
+
+(defn- command-of
+  """
+  Returns [file args] for the command, or for the user's login shell, run as
+  a login shell, if there is none.
+  """
+  [command]
+  (if (and command (not (empty? command)))
+    [(first command) (vec command)]
+    (let [shell (or (pty/user-shell) (os/getenv "SHELL") "/bin/sh")
+          name (last (string/split "/" shell))]
+      [shell [(string "-" name)]])))
+
+(defn- serve
+  """
+  Binds the socket, prints the MOSH CONNECT line, detaches and runs the
+  session. Returns the exit status.
+  """
+  [opts params]
+  (def [low high] (if (opts "port") (parse-ports (opts "port")) default-ports))
+  (def [sock port] (bind (bind-address opts) low high))
+  (def env (shell-env (get opts "locale" [])))
+  (def [file argv] (command-of (params :command)))
+  (def key (os/cryptorand 16))
+  (print "MOSH CONNECT " port " " (base64/encode key))
+  (flush)
+  (pty/detach)
+  (def p (pty/spawn file argv env 80 24))
+  (session/run {:socket sock :key key :pty p :vt (vt/new 80 24)})
+  0)
+
+(defn- start
+  """
+  Starts the server as a process of its own with args, the arguments after
+  `new`, and relays its MOSH CONNECT line. Returns the exit status.
+  """
+  [args]
+  (def argv ![(pty/executable) "new" "--serve"])
+  (each a args (array/push! argv a))
+  (def null (file/open "/dev/null" :r))
+  (def proc (os/spawn argv :d {:in null :out :pipe}))
+  (file/close null)
+  ; The server closes its end of the pipe when it detaches, or when it fails,
+  ; in which case it has already said why on standard error.
+  (def out (string (or (:read (proc :out) :all) "")))
+  (if (string/has-prefix? "MOSH CONNECT " out)
+    (do
+      (prin "\n" out "\n")
+      (flush)
+      (eprint "\nmoonfish " version/value "\n[moonfish detached, pid = " (proc :pid) "]")
+      0)
+    1))
 
 (defn- run
   """
   Runs moonfish with args, the command-line arguments after the program
-  name, and returns the exit status. Only --version is handled so far.
+  name, and returns the exit status.
   """
   [args]
-  (case (get args 0)
-    "--version" (do (print version/value) 0)
-    (error "not implemented yet")))
+  (def parsed (args/parse-args "moonfish" config args))
+  (def sub (parsed :sub))
+  (cond
+    (get-in parsed [:opts "version"])
+    (do (print version/value) 0)
+    (not (empty? (parsed :help)))
+    (do
+      (prin (parsed :help))
+      (if (or (get-in parsed [:opts "help"]) (get-in sub [:opts "help"])) 0 1))
+    (not (empty? (parsed :err)))
+    (do (eprin (parsed :err)) 1)
+    (get-in sub [:opts "serve"])
+    (serve (sub :opts) (sub :params))
+    (start (array/slice args (+ 1 (index-of "new" args))))))
 
 (defn main [_ & args]
   (def status (try (run args) ([e] (eprint "moonfish: " e) 1)))

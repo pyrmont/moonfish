@@ -1,0 +1,25 @@
+; Base64 encoding (RFC 4648), for the session key that `MOSH CONNECT`
+; prints.
+
+(def- alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+(defn encode
+  """
+  Returns bytes encoded as base64, without padding. Mosh prints its 16-byte
+  key this way, as 22 characters.
+  """
+  [bytes]
+  (def out !"")
+  (def n (length bytes))
+  (var i 0)
+  (while (< i n)
+    (def b0 (get bytes i))
+    (def b1 (if (< (+ i 1) n) (get bytes (+ i 1)) 0))
+    (def b2 (if (< (+ i 2) n) (get bytes (+ i 2)) 0))
+    (def word (+ (* b0 65536) (* b1 256) b2))
+    ; One byte makes two characters, two make three and three make four.
+    (def chars (+ 1 (min 3 (- n i))))
+    (for k 0 chars
+      (buffer/push! out (get alphabet (% (math/floor (/ word (math/pow 64 (- 3 k)))) 64))))
+    (+= i 3))
+  (string out))

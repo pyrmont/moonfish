@@ -414,7 +414,10 @@
   (def newest (last received))
   (def delivered (t :delivered))
   (def base (- (newest :count) (length (newest :events))))
-  (def out (vec (slice (newest :events) (max 0 (- delivered base)))))
+  ; A state with fewer events than have been delivered, which a client
+  ; sends only if it miscounts, has nothing new.
+  (def events (newest :events))
+  (def out (vec (slice events (min (length events) (max 0 (- delivered base))))))
   (put! t :delivered (max delivered (newest :count)))
   ; No state needs events that have been delivered.
   (for i 0 (length received)

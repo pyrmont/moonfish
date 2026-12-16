@@ -1,4 +1,4 @@
-//! The pseudo-terminal the user's shell runs on, and the daemonizing of the
+//! The pseudo-terminal the user's shell runs on, and the detaching of the
 //! server.
 //!
 //! `pty/spawn` opens a pseudo-terminal and starts a program on it as the
@@ -67,6 +67,8 @@ extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
 extern "c" fn sigprocmask(how: c_int, set: ?*const anyopaque, old: ?*anyopaque) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn getuid() c_uint;
+extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
+extern "c" fn realpath(path: [*:0]const u8, resolved: [*]u8) ?[*:0]const u8;
 
 /// The constants that differ between Linux and macOS.
 const sys = switch (builtin.os.tag) {
@@ -491,26 +493,51 @@ fn pidOf(argv: []wattle.Value) wattle.Error!wattle.Value {
 // The server process
 // ==========================================================================
 
-/// Detaches the server from the session that started it: forks, with the
-/// parent exiting at once, then starts a new session and points standard
-/// input, output and error at /dev/null. Implements `(pty/daemonize)`.
+/// Detaches the server from the session that started it: starts a new
+/// session, so it has no controlling terminal and gets no SIGHUP when the
+/// SSH session ends, and points standard input, output and error at
+/// /dev/null. Implements `(pty/detach)`.
 ///
-/// It must be called before any thread starts. This function raises if the
-/// fork fails.
-fn daemonize(argv: []wattle.Value) wattle.Error!wattle.Value {
+/// It does not fork. Wattle's event loop does not survive a fork on macOS,
+/// where a kqueue is not inherited, so the server is started as a process
+/// of its own instead, and detaches itself once it has reported its port.
+///
+/// This function raises if the process leads a process group already, as
+/// setsid then fails.
+fn detach(argv: []wattle.Value) wattle.Error!wattle.Value {
     try wattle.fixarity(argv, 0);
-    const child = fork();
-    if (child < 0) return fail("cannot fork");
-    if (child > 0) _exit(0);
-    _ = setsid();
+    if (setsid() < 0) return fail("cannot start a new session");
     const null_fd = open("/dev/null", O_RDWR);
-    if (null_fd >= 0) {
-        _ = dup2(null_fd, 0);
-        _ = dup2(null_fd, 1);
-        _ = dup2(null_fd, 2);
-        if (null_fd > 2) _ = close(null_fd);
-    }
+    if (null_fd < 0) return fail("cannot open /dev/null");
+    _ = dup2(null_fd, 0);
+    _ = dup2(null_fd, 1);
+    _ = dup2(null_fd, 2);
+    if (null_fd > 2) _ = close(null_fd);
     return wattle.nil();
+}
+
+/// Returns the absolute path of the running executable. Implements
+/// `(pty/executable)`.
+///
+/// This function raises if the path cannot be found.
+fn executable(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 0);
+    var buf: [4096]u8 = undefined;
+    switch (builtin.os.tag) {
+        .linux => {
+            const n = std.c.readlink("/proc/self/exe", &buf, buf.len);
+            if (n < 0 or @as(usize, @intCast(n)) >= buf.len) return fail("cannot find the executable");
+            return wattle.string(buf[0..@intCast(n)]);
+        },
+        .macos => {
+            var size: u32 = buf.len;
+            if (_NSGetExecutablePath(&buf, &size) != 0) return wattle.panic("cannot find the executable");
+            var real: [4096]u8 = undefined;
+            const path = realpath(@ptrCast(&buf), &real) orelse return fail("cannot find the executable");
+            return wattle.string(std.mem.span(path));
+        },
+        else => @compileError("pty supports Linux and macOS"),
+    }
 }
 
 /// Returns the login shell of the user running the server, or nil if the
@@ -559,10 +586,12 @@ fn defs(env: *wattle.Env) wattle.Error!void {
         wattle.reg("pid", &pidOf, "(pty/pid pty)",
             \\Returns the program's process ID.
         ),
-        wattle.reg("daemonize", &daemonize, "(pty/daemonize)",
-            \\Detaches the server: forks with the parent exiting, starts a new
-            \\session and points standard input, output and error at
-            \\/dev/null. Call it before any thread starts.
+        wattle.reg("detach", &detach, "(pty/detach)",
+            \\Detaches the server without forking: starts a new session and
+            \\points standard input, output and error at /dev/null.
+        ),
+        wattle.reg("executable", &executable, "(pty/executable)",
+            \\Returns the absolute path of the running executable.
         ),
         wattle.reg("user-shell", &userShell, "(pty/user-shell)",
             \\Returns the login shell of the user running the server, or nil.

@@ -1,0 +1,120 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native modules from the shared libraries that
+; `wattle build lib` writes, so build them first and run from the project
+; root. Each runs a real shell on a pseudo-terminal and a session on a UDP
+; socket on the loopback interface, and plays the client.
+(module/add-native "pty" (require "../zig-out/lib/libpty"))
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+(module/add-native "zlib" (require "../zig-out/lib/libzlib"))
+(module/add-native "vt" (require "../zig-out/lib/libvt"))
+
+(import pty)
+(import vt)
+(import ../lib/session)
+(import ../res/helpers/client)
+
+(def- key (os/cryptorand 16))
+(def- env ["PATH=/usr/bin:/bin" "TERM=xterm-256color"])
+
+(defn- start-session [opts script]
+  (def sock (net/listen "127.0.0.1" "0" :datagram true))
+  (def port ((net/localname sock) 1))
+  (def p (pty/spawn "/bin/sh" ["sh" "-c" script] env 80 24))
+  (def result (ev/chan 1))
+  (ev/go (fn [] (ev/give result (session/run (merge {:socket sock :key key :pty p :vt (vt/new 80 24)}
+                                                    opts)))))
+  {:conn (net/connect "127.0.0.1" (string port) :datagram) :result result})
+
+; A client: its own emulator, the server state it has, and its own states.
+(defn- new-client [conn]
+  !{:conn conn :vt (vt/new 80 24) :server-num 0 :seq 0 :num 0 :events ![]})
+
+; Sends the client's newest state, after adding events to it if given. Each
+; diff is from state 0, so it carries every event so far.
+(defn- send!
+  ([c] (send! c nil))
+  ([c events]
+    (when events
+      (put! c :num (+ 1 (c :num)))
+      (each e events (array/push! (c :events) e)))
+    (def d (client/datagram key (c :seq)
+                            {:old-num 0 :new-num (c :num) :ack-num (c :server-num)
+                             :throwaway-num 0 :diff (vec (c :events))}))
+    (put! c :seq (+ 1 (c :seq)))
+    (:write (c :conn) d)))
+
+(defn- apply! [c inst]
+  (def num (inst :new-num))
+  (when (or (= num :shutdown) (> num (c :server-num)))
+    (each e (inst :events)
+      (case (e :type)
+        :resize (vt/resize (c :vt) (e :width) (e :height))
+        :hostbytes (vt/feed (c :vt) (e :bytes))))
+    (put! c :server-num num)))
+
+; Receives the server's datagrams and applies them until (done? c) holds,
+; acknowledging as it goes, giving up after five seconds.
+(defn- until! [c done?]
+  (ev/with-deadline 5
+    (while (not (done? c))
+      (def buf !"")
+      (:read (c :conn) 65536 buf)
+      (each inst (client/instructions key [[(string buf) nil]])
+        (apply! c inst))
+      (send! c)))
+  c)
+
+(defn- screen [c] (vt/text (vt/snapshot (c :vt))))
+
+(defn- shows? [s] (fn [c] (find #(string/find s $) (screen c))))
+
+(deftest output-input-and-shutdown
+  (def s (start-session {} (string "printf 'hello \\033]8;;https://example.com\\033\\\\link\\033]8;;\\033\\\\\\n';"
+                                "read line; echo \"got:$line\"; exit 3")))
+  (def c (new-client (s :conn)))
+  (send! c [{:type :resize :width 40 :height 10}])
+  (until! c (shows? "hello link"))
+  (is (== [40 10] (vt/size (vt/snapshot (c :vt)))))
+  (send! c [{:type :keystroke :bytes "abc\r"}])
+  (until! c (shows? "got:abc"))
+  ; The shell has exited, so the server shuts down and the client acks it.
+  (until! c #(= :shutdown ($ :server-num)))
+  (send! c)
+  (is (== 3 (ev/with-deadline 5 (ev/take (s :result))))))
+
+(deftest hyperlinks-reach-the-client
+  (def s (start-session {} "printf '\\033]8;;https://example.com\\033\\\\link\\033]8;;\\033\\\\'; sleep 5"))
+  (def c (new-client (s :conn)))
+  (def seen !"")
+  ; Watch the raw hostbytes for the link.
+  (send! c [{:type :resize :width 40 :height 10}])
+  (ev/with-deadline 5
+    (while (not (string/find "\e]8;;https://example.com\e\\" seen))
+      (def buf !"")
+      (:read (c :conn) 65536 buf)
+      (each inst (client/instructions key [[(string buf) nil]])
+        (each e (inst :events)
+          (when (= :hostbytes (e :type)) (buffer/push! seen (e :bytes)))))
+      (send! c)))
+  (is (string/find "link" seen)))
+
+(deftest client-shutdown
+  (def s (start-session {} "sleep 10"))
+  (def c (new-client (s :conn)))
+  (send! c [{:type :resize :width 40 :height 10}])
+  (until! c #(pos? ($ :server-num)))
+  (put! c :num :shutdown)
+  (put! c :events ![])
+  ; The session ends once it has acknowledged the client's shutdown.
+  (ev/with-deadline 5
+    (while (= 0 (ev/count (s :result)))
+      (send! c)
+      (ev/sleep 0.05)))
+  (is (nil? (ev/take (s :result)))))
+
+(deftest no-client
+  (def s (start-session {:connect-timeout 200} "sleep 10"))
+  (is (nil? (ev/with-deadline 5 (ev/take (s :result))))))
+
+(run-tests!)

@@ -1,0 +1,224 @@
+; The loop that joins the UDP socket, the shell's pseudo-terminal and the
+; terminal emulator.
+;
+; The shell's output goes to the emulator, and the emulator's replies to
+; queries go back to the shell. The client's keystrokes go to the shell and
+; its resizes to both. The transport carries the screen to the client as a
+; series of states, each a snapshot of the emulator and the echo
+; acknowledgement, and decides when to send.
+;
+; The session ends when the shell exits and the client acknowledges the
+; shutdown (or stops answering), when the client shuts down, or when no
+; client is heard from within `connect-timeout` of the start.
+
+(import pty)
+(import vt)
+(import ./messages)
+(import ./transport)
+
+(def connect-timeout
+  "How long the server waits for the first client datagram, in ms."
+  60000)
+
+(def echo-delay
+  """
+  How long a client state's input has to reach the shell before the server
+  acknowledges it as echoed, in ms. The client stops showing its predictions
+  for that input once the acknowledgement arrives, so the shell's echo
+  should be on the screen by then.
+  """
+  50)
+
+(def- max-datagram 65536)
+
+(def- pending-write-retry
+  "How soon to retry writing input the shell has not taken, in ms."
+  10)
+
+(def max-size
+  "The largest number of columns or rows a client may resize the screen to."
+  1000)
+
+(defn screen-diff
+  """
+  Returns the encoded HostMessage that turns old into new, two screen
+  states, or an empty string if they are the same. A screen state is a map
+  of :snapshot and :echo-ack.
+  """
+  [old new]
+  (def events ![])
+  (unless (= (old :echo-ack) (new :echo-ack))
+    (array/push! events {:type :echo-ack :num (new :echo-ack)}))
+  (def [cols rows] (vt/size (new :snapshot)))
+  (unless (= (vt/size (old :snapshot)) [cols rows])
+    (array/push! events {:type :resize :width cols :height rows}))
+  (def bytes (vt/diff (old :snapshot) (new :snapshot)))
+  (unless (empty? bytes)
+    (array/push! events {:type :hostbytes :bytes bytes}))
+  (if (empty? events) "" (messages/encode-host-message events)))
+
+(defn- now-ms
+  "Returns the time in whole milliseconds, as the transport takes it."
+  []
+  (math/floor (* 1000 (os/clock :monotonic))))
+
+(defn- take-within
+  """
+  Returns the next value from ch, waiting at most ms, or nil if none came.
+  """
+  [ch ms]
+  (cond
+    (pos? (ev/count ch)) (ev/take ch)
+    (<= ms 0) nil
+    (= ms math/inf) (ev/take ch)
+    (try
+      (ev/with-deadline (/ ms 1000) (ev/take ch))
+      ([e] (if (= e "deadline expired") nil (error e))))))
+
+(defn- valid-size? [w h]
+  (and (int? w) (int? h) (< 0 w) (< 0 h) (<= w max-size) (<= h max-size)))
+
+(defn run
+  """
+  Runs a session until it ends and returns the shell's exit status, or nil
+  if the shell had not exited. opts is a map:
+
+  - :socket, a bound UDP stream.
+  - :key, the 16-byte session key.
+  - :pty, the shell's pseudo-terminal from `pty/spawn`.
+  - :vt, the emulator, of the pseudo-terminal's size.
+  - :connect-timeout, overriding `connect-timeout`.
+  """
+  [opts]
+  (def sock (opts :socket))
+  (def p (opts :pty))
+  (def term (opts :vt))
+  (def start (now-ms))
+  (def wait-for-client (get opts :connect-timeout connect-timeout))
+  (def events (ev/chan 64))
+
+  (var screen {:snapshot (vt/snapshot term) :echo-ack 0})
+  (def t (transport/new (opts :key) {:diff screen-diff :initial screen :now start}))
+
+  ; The readers. Each runs until its source ends or the session cancels it
+  ; on the way out.
+  (def net-reader
+    (ev/go (fn []
+             (try
+               (forever
+                 (def buf !"")
+                 (def addr (:recv-from sock max-datagram buf))
+                 (ev/give events [:net (string buf) addr]))
+               ([_] nil)))))
+  (def pty-reader
+    (ev/go (fn []
+             (try
+               (do
+                 (var chunk (pty/read p))
+                 (while chunk
+                   (ev/give events [:pty chunk])
+                   (set chunk (pty/read p)))
+                 (ev/give events [:pty nil]))
+               ([_] nil)))))
+
+  (def pending !"")
+  (var shell-done? false)
+  (var dirty? false)
+  (var status nil)
+  ; The client states whose input has reached the shell, as [num at] pairs,
+  ; oldest first, not yet acknowledged as echoed.
+  (def echoes ![])
+  (var last-remote 0)
+
+  (defn write-pending! []
+    (unless (empty? pending)
+      ; Input to a shell that has closed its terminal is dropped.
+      (def n (try (pty/write p pending) ([_] (length pending))))
+      (def rest (buffer/slice pending n))
+      (buffer/clear! pending)
+      (buffer/push! pending rest)))
+
+  (defn handle-user-events! [now]
+    (each e (transport/user-events! t)
+      (case (e :type)
+        :keystroke (buffer/push! pending (e :bytes))
+        :resize (let [w (e :width) h (e :height)]
+                  (when (valid-size? w h)
+                    (vt/resize term w h)
+                    (try (pty/resize p w h) ([_] nil))
+                    (set dirty? true)))))
+    (write-pending!)
+    (def num (transport/remote-num t))
+    (when (and (number? num) (> num last-remote))
+      (set last-remote num)
+      (array/push! echoes [num now])))
+
+  (defn echo-ack [now]
+    (var ack (screen :echo-ack))
+    (while (and (not (empty? echoes)) (<= (+ ((first echoes) 1) echo-delay) now))
+      (set ack ((first echoes) 0))
+      (array/remove! echoes 0))
+    ack)
+
+  (defn handle! [event now]
+    (def [source x addr] event)
+    (cond
+      (= source :net)
+      (do
+        (transport/receive! t now x addr)
+        (handle-user-events! now))
+      (nil? x)
+      (do
+        (set shell-done? true)
+        (transport/start-shutdown! t now))
+      (do
+        (vt/feed term x)
+        (def replies (vt/replies term))
+        (unless (empty? replies) (buffer/push! pending replies))
+        (write-pending!)
+        (set dirty? true))))
+
+  (defn finished? [now]
+    (cond
+      (and shell-done?
+           (or (transport/shutdown-acked? t) (transport/shutdown-timed-out? t now))) true
+      (and (transport/client-shutdown? t) (transport/client-shutdown-acked? t)) true
+      (and (nil? (transport/last-heard t)) (>= (- now start) wait-for-client)) true
+      false))
+
+  (defer (do
+           (ev/cancel net-reader "session over")
+           (ev/cancel pty-reader "session over"))
+    (var now start)
+    (while (not (finished? now))
+      ; Wait for an event or for the next thing that has to happen.
+      (def wake (min (transport/next-wakeup t now)
+                     (if (empty? echoes) math/inf (+ ((first echoes) 1) echo-delay))
+                     (if (empty? pending) math/inf (+ now pending-write-retry))
+                     (if (transport/last-heard t) math/inf (+ start wait-for-client))))
+      (var event (take-within events (- wake now)))
+      (set now (now-ms))
+      ; Take everything already waiting, so a burst of output makes one
+      ; snapshot rather than one for each read.
+      (while event
+        (handle! event now)
+        (set event (when (pos? (ev/count events)) (ev/take events))))
+      (write-pending!)
+      (def ack (echo-ack now))
+      (when (or dirty? (not= ack (screen :echo-ack)))
+        (set screen {:snapshot (if dirty? (vt/snapshot term) (screen :snapshot))
+                     :echo-ack ack})
+        (set dirty? false)
+        (transport/set-current! t screen))
+      (each [datagram addr] (transport/tick! t now)
+        (try (:send-to sock addr datagram) ([_] nil)))))
+
+  (pty/hangup p)
+  (when shell-done?
+    (var tries 0)
+    (while (and (nil? status) (< tries 100))
+      (set status (pty/wait p))
+      (when (nil? status) (ev/sleep 0.01))
+      (++ tries)))
+  (pty/close p)
+  status)

@@ -1,0 +1,11 @@
+; Detaches with pty/detach, then writes its process ID, whether it leads its
+; session and whether standard output is still a terminal to the file named
+; by its argument. Run from the project root, after `wattle build lib`.
+
+(module/add-native "pty" (require "../../zig-out/lib/libpty"))
+
+(import pty)
+
+(defn main [_ out]
+  (pty/detach)
+  (spit out (string/format "%d %q" (os/getpid) (os/isatty stdout))))

@@ -8,7 +8,16 @@ Zig. It works with stock `mosh-client` and with other Mosh clients.
 [Mosh]: https://mosh.org
 [Wattle]: https://github.com/pyrmont/wattle
 
-Moonfish is in development and does not run sessions yet.
+Moonfish is in development. It runs sessions with stock `mosh-client`;
+its diffs are full repaints for now.
+
+## Using
+
+Install `moonfish` on the server and point the client at it:
+
+```console
+$ mosh --server=moonfish example.com
+```
 
 ## Building
 

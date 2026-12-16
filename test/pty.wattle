@@ -1,0 +1,146 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native module from the shared library that
+; `wattle build lib` writes, so build it first and run from the project root.
+; They run real programs on real pseudo-terminals.
+(module/add-native "pty" (require "../zig-out/lib/libpty"))
+
+(import pty)
+
+(def- env ["PATH=/usr/bin:/bin" "TERM=xterm-256color" "FOO=bar"])
+
+(defn- sh-sized [script cols rows]
+  (pty/spawn "/bin/sh" ["sh" "-c" script] env cols rows))
+
+(defn- sh [script] (sh-sized script 80 24))
+
+; Returns everything p writes until it closes the terminal, giving up after
+; five seconds.
+(defn- read-all [p]
+  (def out !"")
+  (ev/with-deadline 5
+    (var chunk (pty/read p))
+    (while chunk
+      (buffer/push! out chunk)
+      (set chunk (pty/read p))))
+  (string out))
+
+; Returns what p has written once its output holds s.
+(defn- read-until [p s]
+  (def out !"")
+  (ev/with-deadline 5
+    (while (not (string/find s out))
+      (buffer/push! out (or (pty/read p) (error "the terminal closed")))))
+  (string out))
+
+; Returns p's exit status, waiting up to five seconds for it to exit.
+(defn- exit-status [p]
+  (var status (pty/wait p))
+  (var tries 0)
+  (while (and (nil? status) (< tries 500))
+    (ev/sleep 0.01)
+    (set status (pty/wait p))
+    (++ tries))
+  status)
+
+(deftest output-and-exit
+  (def p (sh "echo hello"))
+  (is (== "hello\r\n" (read-all p)))
+  (is (== 0 (exit-status p))))
+
+(deftest exit-status-is-reported
+  (def p (sh "exit 3"))
+  (read-all p)
+  (is (== 3 (exit-status p))))
+
+(deftest runs-on-a-controlling-terminal
+  (def p (sh "[ -t 0 ] && [ -t 1 ] && tty"))
+  (is (string/has-prefix? "/dev/" (read-all p))))
+
+(deftest environment
+  (is (== "bar xterm-256color\r\n" (read-all (sh "echo $FOO $TERM")))))
+
+(deftest file-found-on-path
+  (def p (pty/spawn "sh" ["sh" "-c" "echo found"] env 80 24))
+  (is (== "found\r\n" (read-all p))))
+
+(deftest file-not-found
+  (is (thrown? (pty/spawn "no-such-program" ["x"] env 80 24))))
+
+(deftest window-size
+  (is (== "24 80\r\n" (read-all (sh "stty size"))))
+  (is (== "50 132\r\n" (read-all (sh-sized "stty size" 132 50)))))
+
+(deftest resize-signals-the-program
+  (def p (sh "trap 'stty size; exit 0' WINCH; echo ready; while :; do sleep 0.05; done"))
+  (read-until p "ready")
+  (pty/resize p 100 30)
+  (is (string/find "30 100" (read-all p))))
+
+(deftest input-is-written
+  ; Input written before the program has set up its terminal can be lost, so
+  ; the program says when it is ready.
+  (def p (sh "echo ready; exec cat"))
+  (read-until p "ready")
+  (is (== 4 (pty/write p "abc\n")))
+  ; The terminal echoes the line, then cat writes it back.
+  (is (string/find "abc\r\nabc\r\n" (read-until p "abc\r\nabc\r\n")))
+  (pty/write p "\x04")
+  (read-all p)
+  (is (== 0 (exit-status p))))
+
+(deftest hangup-ends-the-program
+  (def p (sh "echo ready; sleep 10"))
+  (read-until p "ready")
+  (pty/hangup p)
+  (read-all p)
+  (is (== 129 (exit-status p))))
+
+(deftest other-fibers-run-during-a-read
+  (def p (sh "sleep 0.3; echo done"))
+  (def ticks ![])
+  (def ticker (ev/spawn (for i 0 3 (ev/sleep 0.05) (array/push! ticks i))))
+  (is (== "done\r\n" (read-all p)))
+  (is (== 3 (length ticks))))
+
+(deftest one-read-at-a-time
+  (def p (sh "sleep 0.2; echo x"))
+  (def reader (ev/spawn (pty/read p)))
+  (ev/sleep 0.01)
+  (is (thrown? (pty/read p)))
+  ; The first read still gets the output.
+  (is (== 0 (exit-status p))))
+
+(deftest closed-pty-refuses
+  (def p (sh "exit 0"))
+  (read-all p)
+  (pty/close p)
+  (is (thrown? (pty/write p "x")))
+  (is (thrown? (pty/resize p 80 24))))
+
+(deftest bad-window-size
+  (is (thrown? (sh-sized "true" 0 24)))
+  (is (thrown? (sh-sized "true" 80 70000))))
+
+(deftest user-shell
+  (def shell (pty/user-shell))
+  (is (string/has-prefix? "/" shell)))
+
+(deftest daemonize
+  ; The helper's first process exits as soon as it has forked, and the child
+  ; carries on detached, in a different process, with no terminal.
+  (def out (string (os/cwd) "/tmp/daemon-test-" (os/getpid)))
+  (os/mkdir (string (os/cwd) "/tmp"))
+  (when (os/stat out) (os/rm out))
+  (def code (os/execute ["wattle" "res/helpers/daemon.wattle" out] :p))
+  (is (== 0 code))
+  (var tries 0)
+  (while (and (nil? (os/stat out)) (< tries 500))
+    (ev/sleep 0.01)
+    (++ tries))
+  (def [parent child tty] (string/split " " (slurp out)))
+  (is (not= parent child))
+  (is (== "false" tty))
+  (os/rm out))
+
+(run-tests!)

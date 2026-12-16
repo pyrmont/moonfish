@@ -1,0 +1,12 @@
+; Daemonizes with pty/daemonize, then writes its process ID and whether
+; standard output is still a terminal to the file named by its argument.
+; Run from the project root, after `wattle build lib`.
+
+(module/add-native "pty" (require "../../zig-out/lib/libpty"))
+
+(import pty)
+
+(defn main [_ out]
+  (def parent (os/getpid))
+  (pty/daemonize)
+  (spit out (string/format "%d %d %q" parent (os/getpid) (os/isatty stdout))))

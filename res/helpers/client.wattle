@@ -1,0 +1,55 @@
+; A minimal Mosh client for testing the server's transport: it builds the
+; datagrams a client sends and reads the instructions in the server's.
+; Load the ocb and zlib native modules before importing it.
+
+(import zlib)
+(import ../../lib/fragment)
+(import ../../lib/messages)
+(import ../../lib/packet)
+
+(defn datagram
+  """
+  Returns a client datagram, under key, with sequence number n carrying
+  inst, an Instruction map whose :diff may be given as a vector of user
+  events. opts is a map with :timestamp and :timestamp-reply.
+  """
+  ([key n inst] (datagram key n inst {}))
+  ([key n inst opts]
+    (def diff (get inst :diff))
+    (def inst (if (indexed? diff)
+                (assoc inst :diff (messages/encode-user-message diff))
+                inst))
+    (def payload (zlib/compress (messages/encode-instruction inst)))
+    (def [frag] (fragment/split (+ 1 n) payload 10000))
+    (packet/seal key {:direction :to-server
+                      :seq n
+                      :timestamp (get opts :timestamp 0)
+                      :timestamp-reply (get opts :timestamp-reply)
+                      :payload frag})))
+
+(defn instructions
+  """
+  Returns the instructions in out, the [datagram addr] pairs a server
+  transport sent, as a vector of Instruction maps, each with :addr, :seq
+  and :timestamp-reply added and its diff decoded into :events.
+  """
+  [key out]
+  (def asm (fragment/assembler))
+  (def found ![])
+  (each [d addr] out
+    (def pkt (packet/open key d))
+    (assert (= :to-client (pkt :direction)) "server datagram has the wrong direction")
+    (when-let [whole (fragment/add! asm (fragment/parse (pkt :payload)))]
+      (def inst (messages/decode-instruction (zlib/decompress whole)))
+      (array/push! found (assoc inst
+                                :addr addr
+                                :seq (pkt :seq)
+                                :timestamp-reply (pkt :timestamp-reply)
+                                :events (messages/decode-host-message (get inst :diff ""))))))
+  (vec found))
+
+(defn summary
+  "Returns inst with only its state numbers and events."
+  [inst]
+  {:old (inst :old-num) :new (inst :new-num) :ack (inst :ack-num)
+   :throwaway (inst :throwaway-num) :events (inst :events)})

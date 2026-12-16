@@ -27,9 +27,9 @@
   (% (math/floor ms) 65536))
 
 (defn- seq-bytes
-  "Returns the 8 bytes of seq with the direction bit set for :to-client."
-  [direction seq]
-  (def buf (bytes/push-uint! !"" 8 seq))
+  "Returns the 8 bytes of n with the direction bit set for :to-client."
+  [direction n]
+  (def buf (bytes/push-uint! !"" 8 n))
   (case direction
     :to-client (put! buf 0 (+ 128 (get buf 0)))
     :to-server nil
@@ -59,12 +59,12 @@
   (when (>= (length datagram) overhead)
     (def head (string/slice datagram 0 8))
     (when-let [plain (ocb/decrypt key (string "\0\0\0\0" head) (string/slice datagram 8))
-               seq (bytes/read-uint (string (string/from-bytes (% (get head 0) 128))
+               n (bytes/read-uint (string (string/from-bytes (% (get head 0) 128))
                                             (string/slice head 1))
                                     0 8)]
       (def reply (bytes/read-uint plain 2 2))
       {:direction (if (>= (get head 0) 128) :to-client :to-server)
-       :seq seq
+       :seq n
        :timestamp (bytes/read-uint plain 0 2)
        :timestamp-reply (if (= no-reply reply) nil reply)
        :payload (string/slice plain 4)})))

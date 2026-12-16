@@ -1,0 +1,471 @@
+; The server side of Mosh's state-synchronisation transport, without I/O.
+;
+; Each side has numbered states. The server's are its screen, which this
+; module treats as opaque values; the client's are the user's input so far.
+; Each instruction carries a diff from a state the receiver is known or
+; assumed to have to the sender's newest, so a lost or reordered datagram
+; never needs replaying: the next instruction covers it.
+;
+; The caller passes in each datagram it receives with `receive!`, sets the
+; newest screen state with `set-current!`, and calls `tick!` when
+; `next-wakeup` says to. `tick!` returns the datagrams to send, each with the
+; address to send it to, which is always the source of the newest
+; authenticated datagram, so the client can roam. Times are milliseconds
+; from any fixed starting point.
+;
+; Either side ends the session by sending the state numbered UINT64_MAX,
+; which the other side acknowledges. Inside this module that number is
+; math/inf, which compares and sorts as it must; it becomes :shutdown only
+; on the wire.
+;
+; The timing follows Mosh's: acknowledge a client state within 100 ms, send
+; at least every 3 s, resend after the retransmission timeout (RFC 6298,
+; 50 ms to 1 s), and send new states no more often than every half round
+; trip, at least 20 ms apart.
+
+(import zlib)
+(import ./fragment)
+(import ./messages)
+(import ./packet)
+
+(def ack-delay
+  "How long a client state may wait for its acknowledgement."
+  100)
+
+(def ack-interval
+  "The longest the server goes without sending."
+  3000)
+
+(def send-interval-min 20)
+(def send-interval-max 250)
+(def rto-min 50)
+(def rto-max 1000)
+
+(def send-mindelay
+  "How long a new screen state waits for more changes before it is sent."
+  8)
+
+(def active-retry-timeout
+  "How long after last hearing from the client the server keeps resending."
+  10000)
+
+(def shutdown-retries
+  "How many shutdown instructions are sent before giving up on an ack."
+  16)
+
+(def default-mtu
+  "The default largest datagram, as Mosh's."
+  500)
+
+(def- max-sent-states 32)
+(def- max-received-states 1024)
+
+(defn- wire [n] (if (= n math/inf) :shutdown n))
+(defn- unwire [n] (if (= n :shutdown) math/inf n))
+
+(defn new
+  """
+  Returns a new transport that encrypts under key, a 16-byte string. opts is
+  a map:
+
+  - :diff, a function of two screen states, old and new, that returns an
+    encoded HostMessage turning old into new, or an empty string if they are
+    the same. Required.
+  - :initial, the screen state numbered 0, which the client starts with.
+  - :same?, a function that says whether two screen states are the same.
+    The default is `=`.
+  - :mtu, the largest datagram to send. The default is `default-mtu`.
+  - :now, the current time.
+  """
+  [key opts]
+  (def now (get opts :now 0))
+  (def mtu (get opts :mtu default-mtu))
+  (def initial (get opts :initial))
+  (assertf (get opts :diff) "a transport needs a :diff function")
+  !{:key key
+    :diff (get opts :diff)
+    :same? (get opts :same? =)
+    :chunk (- mtu packet/overhead fragment/header-size)
+    ; The connection: sequence numbers, timestamps, round trips and roaming.
+    :next-seq 0
+    :expected-seq 0
+    :remote-addr nil
+    :last-heard nil
+    :saved-timestamp nil
+    :saved-timestamp-at nil
+    :srtt 1000
+    :rttvar 500
+    :rtt-hit? false
+    ; The sender: the screen states sent and the client's acknowledgements.
+    :sent ![{:num 0 :timestamp now :state initial}]
+    :assumed 0
+    :current initial
+    :next-ack-time now
+    :next-send-time now
+    :mindelay-clock nil
+    :pending-data-ack? false
+    :ack-num 0
+    :shutdown? false
+    :shutdown-start nil
+    :shutdown-tries 0
+    :instruction-id 0
+    :last-instruction nil
+    :last-ack-sent nil
+    ; The receiver: the client's states, each the count of user events since
+    ; the session began and the events not yet delivered.
+    :received ![{:num 0 :timestamp now :count 0 :events []}]
+    :assembler (fragment/assembler)
+    :delivered 0})
+
+;;; The connection
+
+(defn timeout
+  "Returns t's retransmission timeout, from its round-trip estimate."
+  [t]
+  (min rto-max (max rto-min (math/ceil (+ (t :srtt) (* 4 (t :rttvar)))))))
+
+(defn- send-interval [t]
+  (min send-interval-max (max send-interval-min (math/ceil (/ (t :srtt) 2)))))
+
+(defn- update-rtt!
+  "Folds the round-trip sample r into t's estimate, as RFC 6298 does."
+  [t r]
+  (if (t :rtt-hit?)
+    (do
+      (put! t :rttvar (+ (* 0.75 (t :rttvar)) (* 0.25 (math/abs (- (t :srtt) r)))))
+      (put! t :srtt (+ (* 0.875 (t :srtt)) (* 0.125 r))))
+    (do
+      (put! t :srtt r)
+      (put! t :rttvar (/ r 2))
+      (put! t :rtt-hit? true))))
+
+(defn- timestamp-reply!
+  """
+  Returns the timestamp reply for a datagram sent at now: the client's last
+  timestamp, advanced by how long it has been held, if it arrived within the
+  last second and has not been replied to. Clears it.
+  """
+  [t now]
+  (def saved (t :saved-timestamp))
+  (def at (t :saved-timestamp-at))
+  (put! t :saved-timestamp nil)
+  (when (and saved (< (- now at) 1000))
+    (% (+ saved (- now at)) 65536)))
+
+(defn- seal!
+  "Returns payload as the next datagram sent at now."
+  [t now payload]
+  (def n (t :next-seq))
+  (put! t :next-seq (+ 1 n))
+  (packet/seal (t :key) {:direction :to-client
+                         :seq n
+                         :timestamp (packet/timestamp now)
+                         :timestamp-reply (timestamp-reply! t now)
+                         :payload payload}))
+
+;;; The sender
+
+(defn- sent-state
+  "Returns the sent state numbered num, or the oldest if there is none."
+  [t num]
+  (or (find #(= num ($ :num)) (t :sent)) (first (t :sent))))
+
+(defn- update-assumed!
+  """
+  Assumes the client has each state sent recently enough that its
+  acknowledgement could not yet have arrived, and sets :assumed to the
+  newest such state that follows an unbroken run from the oldest.
+  """
+  [t now]
+  (def sent (t :sent))
+  (var assumed ((first sent) :num))
+  (var i 1)
+  (while (and (< i (length sent))
+              (< (- now ((get sent i) :timestamp)) (+ (timeout t) ack-delay)))
+    (set assumed ((get sent i) :num))
+    (++ i))
+  (put! t :assumed assumed))
+
+(defn- calculate-timers!
+  "Sets when t next acknowledges and next sends, as of now."
+  [t now]
+  (update-assumed! t now)
+  (when (and (t :pending-data-ack?) (> (t :next-ack-time) (+ now ack-delay)))
+    (put! t :next-ack-time (+ now ack-delay)))
+  (def same? (t :same?))
+  (def current (t :current))
+  (def back (last (t :sent)))
+  (def heard? (and (t :last-heard) (> (+ (t :last-heard) active-retry-timeout) now)))
+  (cond
+    (not (same? current (back :state)))
+    (do
+      (unless (t :mindelay-clock) (put! t :mindelay-clock now))
+      (put! t :next-send-time (max (+ (t :mindelay-clock) send-mindelay)
+                                   (+ (back :timestamp) (send-interval t)))))
+    (and heard? (not (same? current ((sent-state t (t :assumed)) :state))))
+    (put! t :next-send-time (max (+ (back :timestamp) (send-interval t))
+                                 (if (t :mindelay-clock)
+                                   (+ (t :mindelay-clock) send-mindelay)
+                                   0)))
+    (and heard? (not (same? current ((first (t :sent)) :state))))
+    (put! t :next-send-time (+ (back :timestamp) (timeout t) ack-delay))
+    (put! t :next-send-time math/inf))
+  (when (or (t :shutdown?) (= math/inf (t :ack-num)))
+    (put! t :next-ack-time (+ (back :timestamp) (send-interval t)))))
+
+(defn- add-sent-state!
+  "Records that state was sent as num at now, keeping at most 32 states."
+  [t now num state]
+  (def sent (t :sent))
+  (array/push! sent {:num num :timestamp now :state state})
+  (when (> (length sent) max-sent-states)
+    (array/remove! sent (- (length sent) 16))))
+
+(defn- same-instruction? [a b]
+  (and a b
+       (every? (map #(= (get a $) (get b $))
+                    [:old-num :new-num :ack-num :throwaway-num :diff]))))
+
+(defn- send-in-fragments!
+  """
+  Returns the datagrams of an instruction carrying diff from the assumed
+  state to new-num.
+  """
+  [t now diff new-num]
+  (def inst {:old-num (wire (t :assumed))
+             :new-num (wire new-num)
+             :ack-num (wire (t :ack-num))
+             :throwaway-num (wire ((first (t :sent)) :num))
+             :diff diff})
+  (when (= math/inf new-num)
+    (put! t :shutdown-tries (+ 1 (t :shutdown-tries))))
+  (unless (same-instruction? inst (t :last-instruction))
+    (put! t :instruction-id (+ 1 (t :instruction-id))))
+  (put! t :last-instruction inst)
+  (put! t :last-ack-sent (t :ack-num))
+  (put! t :pending-data-ack? false)
+  (def payload (zlib/compress (messages/encode-instruction inst)))
+  (def addr (t :remote-addr))
+  (vec (map (fn [p] [(seal! t now p) addr])
+            (fragment/split (t :instruction-id) payload (t :chunk)))))
+
+(defn- send-to-receiver!
+  "Returns the datagrams that send the current state, as diff, at now."
+  [t now diff]
+  (def back (last (t :sent)))
+  (def new-num (cond
+                 (t :shutdown?) math/inf
+                 ((t :same?) (t :current) (back :state)) (back :num)
+                 (+ 1 (back :num))))
+  (if (= new-num (back :num))
+    (put! (t :sent) (- (length (t :sent)) 1) (assoc back :timestamp now))
+    (add-sent-state! t now new-num (t :current)))
+  (def out (send-in-fragments! t now diff new-num))
+  (put! t :assumed new-num)
+  (put! t :next-ack-time (+ now ack-interval))
+  (put! t :next-send-time math/inf)
+  out)
+
+(defn- send-empty-ack!
+  "Returns the datagrams of an instruction with no diff, sent at now."
+  [t now]
+  (def new-num (if (t :shutdown?) math/inf (+ 1 ((last (t :sent)) :num))))
+  (add-sent-state! t now new-num (t :current))
+  (def out (send-in-fragments! t now "" new-num))
+  (put! t :next-ack-time (+ now ack-interval))
+  (put! t :next-send-time math/inf)
+  out)
+
+(defn set-current!
+  "Sets state as t's newest screen state."
+  [t state]
+  (put! t :current state))
+
+(defn next-wakeup
+  """
+  Returns the time at or after now when `tick!` next has something to send,
+  or math/inf if it has nothing until a datagram arrives or the screen
+  changes.
+  """
+  [t now]
+  (calculate-timers! t now)
+  (if (t :remote-addr)
+    (max now (min (t :next-ack-time) (t :next-send-time)))
+    math/inf))
+
+(defn tick!
+  """
+  Returns the datagrams t has to send at now, as a vector of [datagram
+  addr] pairs. It is empty when there is nothing to send yet, and always
+  empty before any datagram from the client has authenticated.
+  """
+  [t now]
+  (calculate-timers! t now)
+  (if (or (nil? (t :remote-addr))
+          (and (< now (t :next-ack-time)) (< now (t :next-send-time))))
+    []
+    (do
+      (def diff-fn (t :diff))
+      (def current (t :current))
+      (var diff (diff-fn ((sent-state t (t :assumed)) :state) current))
+      ; Resending from the oldest state, which the client is known to have,
+      ; is safer than building on one it is only assumed to have, so do that
+      ; when it costs little more.
+      (def front (first (t :sent)))
+      (unless (= (t :assumed) (front :num))
+        (def resend (diff-fn (front :state) current))
+        (when (or (<= (length resend) (length diff))
+                  (and (< (length resend) 1000) (< (- (length resend) (length diff)) 100)))
+          (put! t :assumed (front :num))
+          (set diff resend)))
+      (cond
+        (empty? diff)
+        (let [out (if (>= now (t :next-ack-time)) (send-empty-ack! t now) [])]
+          (when (>= now (t :next-send-time))
+            (put! t :next-send-time math/inf))
+          (put! t :mindelay-clock nil)
+          out)
+        (or (>= now (t :next-send-time)) (>= now (t :next-ack-time)))
+        (let [out (send-to-receiver! t now diff)]
+          (put! t :mindelay-clock nil)
+          out)
+        []))))
+
+;;; The receiver
+
+(defn- process-ack!
+  "Forgets the sent states older than ack, if ack names one still kept."
+  [t ack]
+  (def sent (t :sent))
+  (when (find #(= ack ($ :num)) sent)
+    (while (< ((first sent) :num) ack)
+      (array/remove! sent 0))))
+
+(defn- insert-received!
+  "Inserts state into t's received states, which are sorted by number."
+  [t state]
+  (def received (t :received))
+  (var i (length received))
+  (while (and (> i 0) (> ((get received (- i 1)) :num) (state :num)))
+    (-- i))
+  (array/insert! received i state))
+
+(defn- apply-instruction!
+  "Applies inst, a decoded instruction from the client, received at now."
+  [t now inst]
+  (process-ack! t (unwire (inst :ack-num)))
+  (def new-num (unwire (inst :new-num)))
+  (def received (t :received))
+  (def ref (find #(= (unwire (inst :old-num)) ($ :num)) received))
+  (when (and ref
+             (not (find #(= new-num ($ :num)) received))
+             (< (length received) max-received-states))
+    (def diff (get inst :diff ""))
+    (def events (if (empty? diff) [] (messages/decode-user-message diff)))
+    (def throwaway (unwire (inst :throwaway-num)))
+    (while (and (> (length received) 0) (< ((first received) :num) throwaway))
+      (array/remove! received 0))
+    (insert-received! t {:num new-num
+                         :timestamp now
+                         :count (+ (ref :count) (length events))
+                         :events (conj (ref :events) |events)})
+    (put! t :ack-num ((last received) :num))
+    ; A state with input is acknowledged within ack-delay of its arrival.
+    (unless (empty? diff)
+      (put! t :pending-data-ack? true)
+      (put! t :next-ack-time (min (t :next-ack-time) (+ now ack-delay))))))
+
+(defn receive!
+  """
+  Takes datagram, received at now from addr. A datagram that does not
+  authenticate, comes from the server's direction or does not complete an
+  instruction changes nothing but the reassembly of fragments.
+  """
+  [t now datagram addr]
+  (when-let [pkt (packet/open (t :key) datagram)]
+    (when (= :to-server (pkt :direction))
+      ; Only an in-order datagram moves the client's address, timestamp and
+      ; round trip, so a delayed one cannot send replies to an old address.
+      (when (>= (pkt :seq) (t :expected-seq))
+        (put! t :expected-seq (+ 1 (pkt :seq)))
+        (put! t :saved-timestamp (pkt :timestamp))
+        (put! t :saved-timestamp-at now)
+        (when-let [reply (pkt :timestamp-reply)]
+          (def r (% (- (packet/timestamp now) reply) 65536))
+          ; A very long round trip means the client was suspended.
+          (when (< r 5000) (update-rtt! t r)))
+        (put! t :last-heard now)
+        (put! t :remote-addr addr))
+      (when-let [frag (fragment/parse (pkt :payload))
+                 whole (fragment/add! (t :assembler) frag)]
+        ; An authenticated instruction that fails to decode is dropped, as
+        ; one that never arrived would be.
+        (def [ok? inst] (protect (messages/decode-instruction (zlib/decompress whole))))
+        (when ok?
+          (apply-instruction! t now inst))))))
+
+(defn user-events!
+  """
+  Returns the keystroke and resize events from the client that have arrived
+  since the last call, in order, and forgets them.
+  """
+  [t]
+  (def received (t :received))
+  (def newest (last received))
+  (def delivered (t :delivered))
+  (def base (- (newest :count) (length (newest :events))))
+  (def out (vec (slice (newest :events) (max 0 (- delivered base)))))
+  (put! t :delivered (max delivered (newest :count)))
+  ; No state needs events that have been delivered.
+  (for i 0 (length received)
+    (def s (get received i))
+    (def drop (- (t :delivered) (- (s :count) (length (s :events)))))
+    (when (> drop 0)
+      (def kept (slice (s :events) (min drop (length (s :events)))))
+      (put! received i (assoc s :events kept))))
+  out)
+
+(defn remote-num
+  "Returns the number of the newest client state, :shutdown included."
+  [t]
+  (wire ((last (t :received)) :num)))
+
+(defn remote-addr
+  "Returns the address of the client, or nil before it has been heard from."
+  [t]
+  (t :remote-addr))
+
+(defn last-heard
+  "Returns when the client was last heard from, or nil."
+  [t]
+  (t :last-heard))
+
+;;; Shutdown
+
+(defn start-shutdown!
+  "Starts ending the session from the server's side at now."
+  [t now]
+  (unless (t :shutdown?)
+    (put! t :shutdown? true)
+    (put! t :shutdown-start now)))
+
+(defn shutdown-acked?
+  "Returns whether the client has acknowledged the server's shutdown."
+  [t]
+  (= math/inf ((first (t :sent)) :num)))
+
+(defn shutdown-timed-out?
+  "Returns whether the server should stop waiting for its shutdown's ack."
+  [t now]
+  (or (>= (t :shutdown-tries) shutdown-retries)
+      (and (t :shutdown?) (>= (- now (t :shutdown-start)) active-retry-timeout))))
+
+(defn client-shutdown?
+  "Returns whether the client has started ending the session."
+  [t]
+  (= math/inf ((last (t :received)) :num)))
+
+(defn client-shutdown-acked?
+  "Returns whether the server has acknowledged the client's shutdown."
+  [t]
+  (= math/inf (t :last-ack-sent)))

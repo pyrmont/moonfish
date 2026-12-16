@@ -1,0 +1,232 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native modules from the shared libraries that
+; `wattle build lib` writes, so build them first and run from the project
+; root.
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+(module/add-native "zlib" (require "../zig-out/lib/libzlib"))
+
+(import ../lib/messages)
+(import ../lib/transport)
+(import ../res/helpers/client)
+(import ../res/helpers/fixtures)
+
+(def- key (string/repeat "k" 16))
+
+; A screen state here is a string, and the diff between two is the newer
+; one as hostbytes, which is enough to see which state an instruction
+; carries.
+(defn- diff [old new]
+  (if (= old new) "" (messages/encode-host-message [{:type :hostbytes :bytes new}])))
+
+(defn- server
+  ([] (server {}))
+  ([opts] (transport/new key (merge {:diff diff :initial "" :now 0} opts))))
+
+(defn- send
+  ([t now n inst] (send t now n inst :a {}))
+  ([t now n inst addr] (send t now n inst addr {}))
+  ([t now n inst addr opts]
+    (transport/receive! t now (client/datagram key n inst opts) addr)))
+
+(defn- sent [t now]
+  (map client/summary (client/instructions key (transport/tick! t now))))
+
+(defn- screen [s] [{:type :hostbytes :bytes s}])
+
+; Returns what t sends at the first moment from now that it has something.
+(defn- sent-next [t now]
+  (sent t (transport/next-wakeup t now)))
+
+(deftest silent-before-first-contact
+  (def t (server))
+  (is (== [] (transport/tick! t 0)))
+  (is (== math/inf (transport/next-wakeup t 0))))
+
+(deftest first-contact-acked
+  (def t (server))
+  (send t 0 0 {:old-num 0 :new-num 1 :diff [{:type :resize :width 80 :height 24}]})
+  (is (== [{:type :resize :width 80 :height 24}] (transport/user-events! t)))
+  (is (== [] (transport/user-events! t)))
+  (is (== [{:old 0 :new 1 :ack 1 :throwaway 0 :events []}] (sent t 0)))
+  ; Nothing more until the heartbeat is due.
+  (is (== [] (sent t 2999)))
+  (is (== [{:old 0 :new 2 :ack 1 :throwaway 0 :events []}] (sent t 3000))))
+
+(deftest replies-go-to-the-newest-address
+  (def t (server))
+  (send t 0 0 {:new-num 1} :a)
+  (is (== [:a] (map #($ :addr) (client/instructions key (transport/tick! t 0)))))
+  (send t 10 2 {:new-num 2} :b)
+  (is (== :b (transport/remote-addr t)))
+  ; A delayed datagram does not move the address back.
+  (send t 20 1 {:new-num 3} :a)
+  (is (== :b (transport/remote-addr t))))
+
+(deftest screen-changes-are-sent
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (transport/set-current! t "hello")
+  ; The new state waits for more changes, then goes no sooner than the
+  ; send interval after the last datagram.
+  (def wake (transport/next-wakeup t 1))
+  (is (<= 9 wake 250))
+  (is (== [] (sent t (- wake 1))))
+  (is (== [{:old 0 :new 2 :ack 1 :throwaway 0 :events (screen "hello")}]
+          (sent t wake))))
+
+(deftest unacknowledged-state-resent
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (transport/set-current! t "a")
+  (def at (transport/next-wakeup t 300))
+  (def first-send (sent t at))
+  (is (== [{:old 0 :new 2 :ack 1 :throwaway 0 :events (screen "a")}] first-send))
+  ; With no ack, the same diff goes again after the retransmission timeout.
+  (def wake (transport/next-wakeup t (+ at 1)))
+  (is (<= (+ at transport/rto-min) wake (+ at transport/rto-max transport/ack-delay)))
+  (is (== first-send (sent t wake))))
+
+(deftest acked-state-becomes-the-base
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (transport/set-current! t "a")
+  (sent-next t 300)
+  (send t 320 1 {:old-num 1 :new-num 1 :ack-num 2})
+  (transport/set-current! t "ab")
+  (is (== [{:old 2 :new 3 :ack 1 :throwaway 2 :events (screen "ab")}]
+          (sent-next t 600))))
+
+(deftest keystrokes-delivered-once-in-order
+  (def t (server))
+  (defn keys [s] [{:type :keystroke :bytes s}])
+  (send t 0 0 {:old-num 0 :new-num 1 :diff (keys "a")})
+  (send t 10 1 {:old-num 0 :new-num 2 :diff (keys "ab")})
+  ; A repeat of state 1 and a state built on 1 arrive late.
+  (send t 20 2 {:old-num 0 :new-num 1 :diff (keys "a")})
+  (is (== (keys "ab") (transport/user-events! t)))
+  (send t 30 3 {:old-num 2 :new-num 3 :diff (keys "c")})
+  (is (== (keys "c") (transport/user-events! t)))
+  ; An instruction from a state the server does not have is dropped.
+  (send t 40 4 {:old-num 9 :new-num 10 :diff (keys "x")})
+  (is (== [] (transport/user-events! t)))
+  (is (== 3 (transport/remote-num t))))
+
+(deftest data-acked-within-ack-delay
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (send t 500 1 {:old-num 1 :new-num 2 :diff [{:type :keystroke :bytes "a"}]})
+  (is (== 600 (transport/next-wakeup t 500)))
+  (is (== 2 ((first (sent t 600)) :ack))))
+
+(deftest round-trip-sets-timeout
+  (def t (server))
+  (is (== transport/rto-max (transport/timeout t)))
+  ; The client replies to the server's first datagram 40 ms after it went.
+  (send t 0 0 {:new-num 1} :a {:timestamp 0})
+  (sent t 0)
+  (send t 40 1 {:new-num 2} :a {:timestamp 40 :timestamp-reply 0})
+  (is (== (+ 40 (* 4 20)) (transport/timeout t))))
+
+(deftest timestamp-replies
+  (def t (server))
+  (send t 100 0 {:new-num 1} :a {:timestamp 7})
+  ; Held for 30 ms, the client's timestamp comes back advanced by 30, once.
+  (def out (client/instructions key (transport/tick! t 130)))
+  (is (== 37 ((first out) :timestamp-reply)))
+  (is (nil? ((first (client/instructions key (transport/tick! t 3130))) :timestamp-reply))))
+
+(deftest large-diffs-are-fragmented
+  (def t (server {:mtu 200}))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (def big (string/join "" (map #(string/format "%04d" $) (range 1000))))
+  (transport/set-current! t big)
+  (def out (transport/tick! t (transport/next-wakeup t 300)))
+  (is (> (length out) 1))
+  (is (every? (map #(<= (length (first $)) 200) out)))
+  (is (== [(screen big)] (map #($ :events) (client/instructions key out)))))
+
+(deftest ignores-bad-datagrams
+  (def t (server))
+  (transport/receive! t 0 "rubbish" :a)
+  (transport/receive! t 0 (client/datagram (string/repeat "x" 16) 0 {:new-num 1}) :a)
+  (is (nil? (transport/remote-addr t))))
+
+(deftest server-shutdown
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (transport/start-shutdown! t 100)
+  (def out (sent t (transport/next-wakeup t 100)))
+  (is (== :shutdown ((first out) :new)))
+  (is (not (transport/shutdown-acked? t)))
+  (send t 150 1 {:new-num 1 :ack-num :shutdown})
+  (is (transport/shutdown-acked? t)))
+
+(deftest server-shutdown-times-out
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (transport/start-shutdown! t 0)
+  (var now 0)
+  (while (not (transport/shutdown-timed-out? t now))
+    (set now (transport/next-wakeup t now))
+    (transport/tick! t now))
+  (is (<= now transport/active-retry-timeout)))
+
+(deftest client-shutdown
+  (def t (server))
+  (send t 0 0 {:new-num 1})
+  (sent t 0)
+  (send t 50 1 {:old-num 1 :new-num :shutdown :ack-num 1})
+  (is (transport/client-shutdown? t))
+  (is (not (transport/client-shutdown-acked? t)))
+  ; The ack goes within a send interval of the last datagram.
+  (def wake (transport/next-wakeup t 50))
+  (is (<= wake transport/send-interval-max))
+  (is (== :shutdown ((first (sent t wake)) :ack)))
+  (is (transport/client-shutdown-acked? t)))
+
+; Moshi's exchange: its first contact, new state 0 with an empty diff, then
+; the keystroke a as state 1.
+(deftest moshi-exchange
+  (def moshi (fixtures/moshi))
+  (def k (moshi :key))
+  (def t (transport/new k {:diff diff :initial "" :now 0}))
+  (transport/receive! t 0 (moshi :xchg_1_client_first_contact_0) :a)
+  (is (== :a (transport/remote-addr t)))
+  (is (== [{:old 0 :new 1 :ack 0 :throwaway 0 :events []}]
+          (map client/summary (client/instructions k (transport/tick! t 0)))))
+  (transport/receive! t 20 (moshi :xchg_2_client_keystroke_a_0) :a)
+  (is (== [{:type :keystroke :bytes "a"}] (transport/user-events! t)))
+  (is (== 1 ((first (map client/summary (client/instructions k (transport/tick! t 120)))) :ack))))
+
+; The client's datagrams from the mosh-server 1.4.0 session, played to this
+; transport: its replies carry the state numbers mosh-server's did.
+(deftest mosh-server-session
+  (def session (fixtures/session))
+  (def k (session :key))
+  (def from-client (filter #(= :to-server (get-in $ [:header :direction])) (session :datagrams)))
+  (def t (transport/new k {:diff diff :initial "" :now 0}))
+  (transport/receive! t 0 ((get from-client 0) :datagram) :a)
+  (is (== [{:type :resize :width 80 :height 24}] (transport/user-events! t)))
+  ; mosh-server's first reply: old 0, new 1, ack 1, throwaway 0, empty diff.
+  (is (== [{:old 0 :new 1 :ack 1 :throwaway 0 :events []}]
+          (map client/summary (client/instructions k (transport/tick! t 1)))))
+  ; The client's typing, a and CR, arrives as state 3.
+  (transport/receive! t 100 ((get from-client 1) :datagram) :a)
+  (transport/receive! t 200 ((get from-client 2) :datagram) :a)
+  (is (== [{:type :keystroke :bytes "a\r"}] (transport/user-events! t)))
+  (is (== 3 (transport/remote-num t)))
+  ; Then its shutdown, which the server acknowledges.
+  (transport/receive! t 300 ((get from-client 3) :datagram) :a)
+  (transport/receive! t 400 ((get from-client 4) :datagram) :a)
+  (is (transport/client-shutdown? t))
+  (def wake (transport/next-wakeup t 400))
+  (is (== :shutdown ((first (map client/summary (client/instructions k (transport/tick! t wake)))) :ack))))
+
+(run-tests!)

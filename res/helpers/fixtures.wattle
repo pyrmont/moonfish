@@ -1,0 +1,45 @@
+; Readers for the byte fixtures in test/fixtures/. Paths are relative to the
+; project root, which is where `wattle test` runs.
+
+(import ./hex)
+
+(defn- lines [path]
+  (filter #(not (or (empty? $) (string/has-prefix? "#" $)))
+          (string/split "\n" (slurp path))))
+
+(defn moshi
+  """
+  Returns the vectors of test/fixtures/moshi.txt as a map from each name, a
+  keyword, to its bytes.
+  """
+  []
+  (def out !{})
+  (each line (lines "test/fixtures/moshi.txt")
+    (def [name value] (string/split " " line))
+    (put! out (keyword name) (hex/decode value)))
+  (freeze out))
+
+(defn session
+  """
+  Returns the capture in test/fixtures/mosh-server-1.4.0-session.txt as a map
+  with :key, the session key, and :datagrams, a vector of maps, one per
+  datagram, with :datagram, :plaintext and :instruction, each as bytes.
+  """
+  []
+  (def out ![])
+  (var key nil)
+  (var instruction nil)
+  (var datagram nil)
+  (each line (string/split "\n" (slurp "test/fixtures/mosh-server-1.4.0-session.txt"))
+    (cond
+      (string/has-prefix? "#   instruction=" line)
+      (set instruction (hex/decode (string/slice line (length "#   instruction="))))
+      (string/has-prefix? "key " line)
+      (set key (hex/decode (string/slice line 4)))
+      (string/has-prefix? "datagram " line)
+      (set datagram (hex/decode (string/slice line 9)))
+      (string/has-prefix? "plaintext " line)
+      (array/push! out {:datagram datagram
+                        :plaintext (hex/decode (string/slice line 10))
+                        :instruction instruction})))
+  {:key key :datagrams (vec out)})

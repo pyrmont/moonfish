@@ -1,0 +1,54 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native module from the shared library that
+; `wattle build lib` writes, so build it first and run from the project root.
+(module/add-native "zlib" (require "../zig-out/lib/libzlib"))
+
+(import zlib)
+(import ../res/helpers/hex)
+(import ../res/helpers/fixtures)
+
+(deftest round-trip
+  (def text (string/repeat "the quick brown fox " 500))
+  (def packed (zlib/compress text))
+  (is (< (length packed) (length text)))
+  (is (== text (zlib/decompress packed))))
+
+(deftest round-trip-empty
+  (is (== "" (zlib/decompress (zlib/compress "")))))
+
+(deftest zlib-framing
+  ; A zlib stream starts with CMF 0x78 and FLG chosen so that the two bytes,
+  ; read as a big-endian number, are a multiple of 31.
+  (def packed (zlib/compress "abc"))
+  (is (== 0x78 (get packed 0)))
+  (is (zero? (% (+ (* 256 (get packed 0)) (get packed 1)) 31))))
+
+(deftest decompress-reference
+  ; "hello" as Python's zlib.compress(b"hello") writes it.
+  (is (== "hello" (zlib/decompress (hex/decode "789ccb48cdc9c90700062c0215")))))
+
+(deftest decompress-limit
+  (def packed (zlib/compress (string/repeat "a" 1000)))
+  (is (== 1000 (length (zlib/decompress packed 1000))))
+  (is (thrown? (zlib/decompress packed 999))))
+
+(deftest decompress-invalid
+  (is (thrown? (zlib/decompress "not zlib data")))
+  ; Raw deflate, with no zlib header, is refused.
+  (is (thrown? (zlib/decompress (hex/decode "cb48cdc9c90700")))))
+
+(deftest moshi-vector
+  (def moshi (fixtures/moshi))
+  (is (== (moshi :zlib_input) (zlib/decompress (moshi :zlib_compressed)))))
+
+; Each datagram of the mosh-server 1.4.0 session is one final fragment: after
+; the 4 bytes of timestamps, an 8-byte fragment ID and a 2-byte fragment
+; number, the rest is the compressed instruction.
+(deftest mosh-server-session
+  (each d (get (fixtures/session) :datagrams)
+    (def packed (string/slice (d :plaintext) 14))
+    (is (== (d :instruction) (zlib/decompress packed)))
+    (is (== (d :instruction) (zlib/decompress (zlib/compress (d :instruction)))))))
+
+(run-tests!)

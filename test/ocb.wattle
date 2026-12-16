@@ -1,0 +1,87 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native module from the shared library that
+; `wattle build lib` writes, so build it first and run from the project root.
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+
+(import ocb)
+(import ../res/helpers/hex)
+(import ../res/helpers/fixtures)
+
+; The vectors are RFC 7253's for AES-128 with a 16-byte tag, the ones with no
+; associated data, as Mosh uses none.
+(def- key (hex/decode "000102030405060708090a0b0c0d0e0f"))
+(def- p40 (hex/decode "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"))
+
+(deftest encrypt-empty
+  (def nonce (hex/decode "bbaa99887766554433221100"))
+  (is (== "785407bfffc8ad9edcc5520ac9111ee6"
+          (hex/encode (ocb/encrypt key nonce "")))))
+
+(deftest encrypt-40-bytes
+  (def nonce (hex/decode "bbaa9988776655443322110f"))
+  (is (== (string "4412923493c57d5de0d700f753cce0d1d2d95060122e9f15a5ddbfc5787e50b5cc55ee507bcb084e"
+                  "479ad363ac366b95a98ca5f3000b1479")
+          (hex/encode (ocb/encrypt key nonce p40)))))
+
+(deftest round-trip
+  (def nonce (hex/decode "000000000000000000000001"))
+  (def data (ocb/encrypt key nonce "hello, mosh"))
+  (is (== (+ 11 16) (length data)))
+  (is (== "hello, mosh" (ocb/decrypt key nonce data))))
+
+(deftest decrypt-rejects-tampering
+  (def nonce (hex/decode "bbaa9988776655443322110f"))
+  (def data (buffer (ocb/encrypt key nonce p40)))
+  (put! data 0 (bxor (get data 0) 1))
+  (is (nil? (ocb/decrypt key nonce data))))
+
+(deftest decrypt-rejects-wrong-nonce
+  (def data (ocb/encrypt key (hex/decode "bbaa9988776655443322110f") p40))
+  (is (nil? (ocb/decrypt key (hex/decode "bbaa99887766554433221100") data))))
+
+(deftest decrypt-rejects-short-data
+  (is (nil? (ocb/decrypt key (hex/decode "bbaa99887766554433221100") "too short"))))
+
+(deftest bad-lengths-raise
+  (def nonce (hex/decode "bbaa99887766554433221100"))
+  (is (thrown? (ocb/encrypt "short" nonce "")))
+  (is (thrown? (ocb/encrypt key "short" ""))))
+
+; Moshi's vectors (test/fixtures/moshi.txt), all under the key 00..0f.
+(def- moshi (fixtures/moshi))
+
+(deftest moshi-seal-both-directions
+  (each dir ["to_client" "to_server"]
+    (defn v [part] (get moshi (keyword (string "ocb_" dir "_seq7_" part))))
+    (is (== (v "sealed") (ocb/encrypt (moshi :key) (v "nonce") (v "plaintext"))))
+    (is (== (v "plaintext") (ocb/decrypt (moshi :key) (v "nonce") (v "sealed"))))))
+
+; A datagram is an 8-byte sequence number, which is also the nonce's last 8
+; bytes, then the sealed plaintext.
+(defn- open-datagram [key datagram]
+  (def nonce (string "\0\0\0\0" (string/slice datagram 0 8)))
+  (ocb/decrypt key nonce (string/slice datagram 8)))
+
+(defn- seal-datagram [key datagram plaintext]
+  (def seq (string/slice datagram 0 8))
+  (string seq (ocb/encrypt key (string "\0\0\0\0" seq) plaintext)))
+
+(deftest moshi-datagrams
+  (def plaintext (hex/decode "1234ffff68656c6c6f"))
+  (each name [:packet_to_client_datagram :packet_to_server_datagram]
+    (is (== plaintext (open-datagram (moshi :key) (moshi name))))
+    (is (== (moshi name) (seal-datagram (moshi :key) (moshi name) plaintext)))))
+
+; A session between stock mosh-client and mosh-server 1.4.0
+; (test/fixtures/mosh-server-1.4.0-session.txt).
+(def- session (fixtures/session))
+
+(deftest mosh-server-session
+  (def key (session :key))
+  (is (== 10 (length (session :datagrams))))
+  (each d (session :datagrams)
+    (is (== (d :plaintext) (open-datagram key (d :datagram))))
+    (is (== (d :datagram) (seal-datagram key (d :datagram) (d :plaintext))))))
+
+(run-tests!)

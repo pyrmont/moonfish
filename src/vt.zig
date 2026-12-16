@@ -1,22 +1,881 @@
 //! The server's terminal emulator over libghostty-vt: feeding PTY output,
 //! query replies, screen snapshots and the diff between two snapshots.
 //!
-//! A stub: it registers no functions yet.
+//! `vt/new` makes a terminal that the session feeds the shell's output with
+//! `vt/feed`. The terminal answers queries such as DA and DSR, and
+//! `vt/replies` returns those answers for the session to write back to the
+//! PTY.
+//!
+//! `vt/snapshot` copies what the client has to show: the cells of the active
+//! screen, the cursor, the title and the modes that change how the client
+//! encodes input. A snapshot does not change afterwards, so the transport can
+//! keep the ones the client may still diff from. Two snapshots of the same
+//! screen are `=`, so the transport can tell when nothing changed.
+//!
+//! `vt/diff` returns the bytes that turn the client's screen from one
+//! snapshot into another. For now that is a full repaint: clear, then every
+//! row with its styles and links, then the title, the modes and the cursor.
+//!
+//! A snapshot records what is visible, not how it was written. A space and
+//! an empty cell are the same, as are a cell erased with a background colour
+//! and a space in that colour, because a repaint cannot tell them apart. Links
+//! without an explicit ID are numbered in order of appearance, because the
+//! terminal's own numbers depend on the history of the screen.
+//!
+//! The alternate screen is not sent: the client has one screen, which shows
+//! whichever screen the server's terminal has active, as Mosh does.
 
+const std = @import("std");
 const ghostty = @import("ghostty-vt");
 const wattle = @import("wattle");
 
-// Makes the build analyse ghostty-vt, so a broken import fails now rather
-// than when the module first uses it.
-comptime {
-    _ = ghostty.Terminal;
+const Terminal = ghostty.Terminal;
+const Stream = ghostty.TerminalStream;
+const Handler = @FieldType(Stream, "handler");
+const Style = ghostty.Style;
+const MouseEvent = @FieldType(@FieldType(Terminal, "flags"), "mouse_event");
+const MouseFormat = @FieldType(@FieldType(Terminal, "flags"), "mouse_format");
+
+const allocator = std.heap.smp_allocator;
+
+/// The most reply bytes held for `vt/replies`. A program that floods the
+/// terminal with queries while nobody drains them loses the excess.
+const max_replies = 64 * 1024;
+
+/// The most bytes of a title kept in a snapshot.
+const max_title = 4096;
+
+// ==========================================================================
+// The terminal
+// ==========================================================================
+
+/// A terminal emulator and the stream that parses its input.
+const Vt = struct {
+    terminal: Terminal,
+    stream: Stream,
+    /// The replies to queries not yet taken by `vt/replies`.
+    replies: std.ArrayList(u8),
+    /// Whether `terminal` and `stream` are initialised.
+    live: bool,
+};
+
+/// Frees the terminal. Implements the `gc` callback. It cannot raise.
+fn vtGc(self: *Vt, _: usize) void {
+    if (!self.live) return;
+    self.stream.deinit();
+    self.terminal.deinit(allocator);
+    self.replies.deinit(allocator);
+    self.live = false;
 }
 
-/// Defines the module's nfunctions, of which there are none yet.
+const vt_type = wattle.define(Vt, .{
+    .name = "vt/terminal",
+    .gc = vtGc,
+});
+
+fn getVt(argv: []const wattle.Value) wattle.Error!*Vt {
+    const t = try wattle.getAbstract(Vt, argv, 0, &vt_type);
+    if (!t.live) return wattle.panic("the terminal is closed");
+    return t;
+}
+
+/// Returns the terminal whose stream owns `handler`.
+fn vtOf(handler: *Handler) *Vt {
+    const stream: *Stream = @fieldParentPtr("handler", handler);
+    return @fieldParentPtr("stream", stream);
+}
+
+/// Keeps a reply for `vt/replies`. Implements the `write_pty` effect. It
+/// cannot raise: a reply that does not fit is dropped.
+fn writePty(handler: *Handler, data: []const u8) void {
+    const t = vtOf(handler);
+    if (t.replies.items.len + data.len > max_replies) return;
+    t.replies.appendSlice(allocator, data) catch {};
+}
+
+/// Answers the device attributes queries as a VT220 with colour. Implements
+/// the `device_attributes` effect.
+fn deviceAttributes(_: *Handler) ghostty.device_attributes.Attributes {
+    return .{};
+}
+
+/// Returns the window size in `argv[n]` and `argv[n + 1]`.
 ///
-/// This function cannot raise.
+/// This function raises if either is not an integer from 1 to 65535.
+fn getSize(argv: []const wattle.Value, n: i32) wattle.Error!struct { u16, u16 } {
+    const cols = try wattle.getUInteger(argv, n);
+    const rows = try wattle.getUInteger(argv, n + 1);
+    if (cols == 0 or rows == 0 or cols > 0xffff or rows > 0xffff)
+        return wattle.panicFormat("invalid window size {d}x{d}", .{ cols, rows });
+    return .{ @intCast(cols), @intCast(rows) };
+}
+
+/// Returns a new terminal of `cols` by `rows`. Implements
+/// `(vt/new cols rows)`.
+///
+/// The terminal keeps no scrollback, as the client has none to show.
+///
+/// This function raises if the size is invalid or memory runs out.
+fn new(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 2);
+    const cols, const rows = try getSize(argv, 0);
+    const t = wattle.new(Vt, &vt_type, null);
+    t.live = false;
+    t.terminal = Terminal.init(ghostty.TinyIo.init.io(), allocator, .{
+        .cols = cols,
+        .rows = rows,
+        .max_scrollback_bytes = 0,
+    }) catch return wattle.panic("cannot make a terminal");
+    var handler: Handler = .init(&t.terminal);
+    handler.effects.write_pty = &writePty;
+    handler.effects.device_attributes = &deviceAttributes;
+    t.stream = .init(.{ .allocator = allocator, .handler = handler });
+    t.replies = .empty;
+    t.live = true;
+    return wattle.abstract(t);
+}
+
+/// Feeds the terminal the program's output. Implements `(vt/feed t bytes)`.
+///
+/// This function raises only for its arguments. The terminal goes on past
+/// anything it cannot parse or store.
+fn feed(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 2);
+    const t = try getVt(argv);
+    const bytes = try wattle.getBytes(argv, 1);
+    t.stream.nextSlice(bytes);
+    return wattle.nil();
+}
+
+/// Changes the terminal's size. Implements `(vt/resize t cols rows)`.
+///
+/// This function raises if the size is invalid or memory runs out.
+fn resize(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 3);
+    const t = try getVt(argv);
+    const cols, const rows = try getSize(argv, 1);
+    t.stream.handler.resize(.{ .cols = cols, .rows = rows }) catch
+        return wattle.panic("cannot resize the terminal");
+    return wattle.nil();
+}
+
+/// Returns the replies to queries since the last call, as a string, and
+/// forgets them. Implements `(vt/replies t)`.
+fn replies(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const t = try getVt(argv);
+    const out = wattle.string(t.replies.items);
+    t.replies.clearRetainingCapacity();
+    return out;
+}
+
+// ==========================================================================
+// Snapshots
+// ==========================================================================
+
+/// A cell as the client shows it.
+const Cell = struct {
+    /// The first codepoint, or 0 for a blank cell.
+    cp: u21,
+    wide: bool,
+    /// Whether this is the second column of a wide character.
+    tail: bool,
+    /// The index in `Snapshot.styles`.
+    style: u16,
+    /// The index in `Snapshot.links`, plus 1, or 0 for no link.
+    link: u16,
+    /// The cell's codepoints after the first, in `Snapshot.extra`.
+    extra_start: u32,
+    extra_len: u16,
+};
+
+/// A link's ID: the one the program gave, or a number for one without.
+const LinkId = union(enum) {
+    explicit: []const u8,
+    implicit: u32,
+};
+
+const Link = struct {
+    uri: []const u8,
+    id: LinkId,
+};
+
+/// The modes the client needs, as set or reset.
+const Modes = packed struct(u16) {
+    cursor_keys: bool = false,
+    keypad_keys: bool = false,
+    reverse_colors: bool = false,
+    origin: bool = false,
+    wraparound: bool = true,
+    cursor_visible: bool = true,
+    bracketed_paste: bool = false,
+    _padding: u9 = 0,
+};
+
+const CursorShape = enum(u8) { default, block, underline, bar };
+
+/// An immutable copy of the screen. Everything it points to is owned by it.
+const Snapshot = struct {
+    cols: u16,
+    rows: u16,
+    /// `cols * rows` cells, by row.
+    cells: []Cell,
+    /// The distinct styles of `cells`.
+    styles: []Style,
+    /// The distinct links of `cells`.
+    links: []Link,
+    /// The codepoints of the cells' grapheme clusters after the first.
+    extra: []u21,
+    title: []const u8,
+    cursor_x: u16,
+    cursor_y: u16,
+    cursor_shape: CursorShape,
+    cursor_blink: bool,
+    modes: Modes,
+    mouse_event: MouseEvent,
+    mouse_format: MouseFormat,
+    /// A hash of everything above, for `hash` and for a quick inequality.
+    digest: u64,
+    /// The allocation that holds the slices above.
+    arena: std.heap.ArenaAllocator,
+};
+
+/// Frees the snapshot. Implements the `gc` callback. It cannot raise.
+fn snapshotGc(self: *Snapshot, _: usize) void {
+    self.arena.deinit();
+}
+
+const snapshot_type = wattle.define(Snapshot, .{
+    .name = "vt/snapshot",
+    .gc = snapshotGc,
+    .compare = snapshotCompare,
+    .hash = snapshotHash,
+});
+
+fn getSnapshot(argv: []const wattle.Value, n: i32) wattle.Error!*Snapshot {
+    return wattle.getAbstract(Snapshot, argv, n, &snapshot_type);
+}
+
+/// Builds a snapshot's slices, interning styles and links.
+const Builder = struct {
+    arena: std.mem.Allocator,
+    cells: []Cell,
+    styles: std.ArrayList(Style) = .empty,
+    style_index: std.AutoHashMapUnmanaged(u128, u16) = .empty,
+    links: std.ArrayList(Link) = .empty,
+    /// From an explicit ID and URI, or an implicit number, to an index.
+    link_index: std.StringHashMapUnmanaged(u16) = .empty,
+    implicit_index: std.AutoHashMapUnmanaged(u32, u16) = .empty,
+    extra: std.ArrayList(u21) = .empty,
+
+    fn styleOf(b: *Builder, s: Style) error{OutOfMemory}!u16 {
+        const gop = try b.style_index.getOrPut(b.arena, @bitCast(s));
+        if (!gop.found_existing) {
+            if (b.styles.items.len > std.math.maxInt(u16)) return error.OutOfMemory;
+            gop.value_ptr.* = @intCast(b.styles.items.len);
+            try b.styles.append(b.arena, s);
+        }
+        return gop.value_ptr.*;
+    }
+
+    fn linkOf(b: *Builder, page: *const ghostty.Page, id: @typeInfo(@typeInfo(@TypeOf(ghostty.Page.lookupHyperlink)).@"fn".return_type.?).optional.child) error{OutOfMemory}!u16 {
+        const entry = page.hyperlink_set.get(page.memory, id);
+        const uri = entry.uri.slice(page.memory);
+        if (b.links.items.len >= std.math.maxInt(u16)) return error.OutOfMemory;
+        const next: u16 = @intCast(b.links.items.len);
+        switch (entry.id) {
+            .explicit => |slice| {
+                const explicit = slice.slice(page.memory);
+                // The key is the ID and the URI, so one ID used for two URIs
+                // makes two links, as it does in the terminal.
+                const key = try std.fmt.allocPrint(b.arena, "{d}:{s}{s}", .{ explicit.len, explicit, uri });
+                const gop = try b.link_index.getOrPut(b.arena, key);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = next;
+                    try b.links.append(b.arena, .{
+                        .uri = try b.arena.dupe(u8, uri),
+                        .id = .{ .explicit = try b.arena.dupe(u8, explicit) },
+                    });
+                }
+                return gop.value_ptr.* + 1;
+            },
+            .implicit => |n| {
+                const gop = try b.implicit_index.getOrPut(b.arena, n);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = next;
+                    // Numbered in order of appearance; see the module notes.
+                    try b.links.append(b.arena, .{
+                        .uri = try b.arena.dupe(u8, uri),
+                        .id = .{ .implicit = @intCast(b.implicit_index.count()) },
+                    });
+                }
+                return gop.value_ptr.* + 1;
+            },
+        }
+    }
+};
+
+/// Fills `b.cells` from the active screen of `t`.
+fn copyCells(b: *Builder, t: *Terminal) error{OutOfMemory}!void {
+    const screen = t.screens.active;
+    const cols: usize = t.cols;
+    const default_style = try b.styleOf(.{});
+    for (0..t.rows) |y| {
+        const pin = screen.pages.pin(.{ .active = .{ .x = 0, .y = @intCast(y) } }) orelse {
+            for (b.cells[y * cols ..][0..cols]) |*c| c.* = blank(default_style);
+            continue;
+        };
+        const page = pin.node.page();
+        const row_cells = pin.cells(.all);
+        for (0..cols) |x| {
+            const out = &b.cells[y * cols + x];
+            if (x >= row_cells.len) {
+                out.* = blank(default_style);
+                continue;
+            }
+            const cell = &row_cells[x];
+            out.* = blank(default_style);
+            switch (cell.wide) {
+                // The second column of a wide character is drawn with it.
+                .spacer_tail => {
+                    out.tail = true;
+                    continue;
+                },
+                // A wide character that did not fit leaves the end of the
+                // row empty.
+                .spacer_head => continue,
+                .narrow, .wide => {},
+            }
+            out.wide = cell.wide == .wide;
+            switch (cell.content_tag) {
+                .bg_color_palette => {
+                    out.style = try b.styleOf(.{ .bg_color = .palette(cell.content.color_palette.data) });
+                    continue;
+                },
+                .bg_color_rgb => {
+                    const c = cell.content.color_rgb;
+                    out.style = try b.styleOf(.{ .bg_color = .rgb(.{ .r = c.r, .g = c.g, .b = c.b }) });
+                    continue;
+                },
+                .codepoint, .codepoint_grapheme => {},
+            }
+            out.style = try b.styleOf(pin.style(cell));
+            if (cell.hyperlink) {
+                if (page.lookupHyperlink(cell)) |id| out.link = try b.linkOf(page, id);
+            }
+            const cp = cell.codepoint();
+            const extra = if (cell.content_tag == .codepoint_grapheme) pin.grapheme(cell) orelse &.{} else &.{};
+            // A space is the same as an empty cell; see the module notes.
+            out.cp = if (cp == ' ' and extra.len == 0) 0 else cp;
+            if (extra.len > 0) {
+                out.extra_start = @intCast(b.extra.items.len);
+                out.extra_len = @intCast(@min(extra.len, std.math.maxInt(u16)));
+                try b.extra.appendSlice(b.arena, extra[0..out.extra_len]);
+            }
+        }
+    }
+}
+
+fn blank(style: u16) Cell {
+    return .{ .cp = 0, .wide = false, .tail = false, .style = style, .link = 0, .extra_start = 0, .extra_len = 0 };
+}
+
+/// Returns the shape the cursor has, or `.default` if no program set one.
+fn cursorShape(t: *Terminal) CursorShape {
+    if (t.cursor.is_default) return .default;
+    return switch (t.screens.active.cursor.cursor_style) {
+        .block, .block_hollow => .block,
+        .underline => .underline,
+        .bar => .bar,
+    };
+}
+
+/// Returns a snapshot of the screen of `t`. Implements `(vt/snapshot t)`.
+///
+/// This function raises if memory runs out.
+fn snapshot(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const t = try getVt(argv);
+    const term = &t.terminal;
+    const s = wattle.new(Snapshot, &snapshot_type, null);
+    s.arena = .init(allocator);
+    fill(s, term) catch {
+        s.arena.deinit();
+        s.arena = .init(allocator);
+        s.* = emptySnapshot(s.arena);
+        return wattle.panic("out of memory");
+    };
+    return wattle.abstract(s);
+}
+
+fn emptySnapshot(arena: std.heap.ArenaAllocator) Snapshot {
+    return .{
+        .cols = 0,
+        .rows = 0,
+        .cells = &.{},
+        .styles = &.{},
+        .links = &.{},
+        .extra = &.{},
+        .title = "",
+        .cursor_x = 0,
+        .cursor_y = 0,
+        .cursor_shape = .default,
+        .cursor_blink = false,
+        .modes = .{},
+        .mouse_event = .none,
+        .mouse_format = .x10,
+        .digest = 0,
+        .arena = arena,
+    };
+}
+
+fn fill(s: *Snapshot, term: *Terminal) error{OutOfMemory}!void {
+    const arena = s.arena.allocator();
+    var b: Builder = .{
+        .arena = arena,
+        .cells = try arena.alloc(Cell, @as(usize, term.cols) * term.rows),
+    };
+    try copyCells(&b, term);
+    const title = term.getTitle() orelse "";
+    const cursor = term.screens.active.cursor;
+    s.* = .{
+        .cols = term.cols,
+        .rows = term.rows,
+        .cells = b.cells,
+        .styles = b.styles.items,
+        .links = b.links.items,
+        .extra = b.extra.items,
+        .title = try arena.dupe(u8, title[0..@min(title.len, max_title)]),
+        .cursor_x = @min(cursor.x, term.cols - 1),
+        .cursor_y = @min(cursor.y, term.rows - 1),
+        .cursor_shape = cursorShape(term),
+        .cursor_blink = term.modes.get(.cursor_blinking),
+        .modes = .{
+            .cursor_keys = term.modes.get(.cursor_keys),
+            .keypad_keys = term.modes.get(.keypad_keys),
+            .reverse_colors = term.modes.get(.reverse_colors),
+            .origin = term.modes.get(.origin),
+            .wraparound = term.modes.get(.wraparound),
+            .cursor_visible = term.modes.get(.cursor_visible),
+            .bracketed_paste = term.modes.get(.bracketed_paste),
+        },
+        .mouse_event = term.flags.mouse_event,
+        .mouse_format = term.flags.mouse_format,
+        .digest = 0,
+        .arena = s.arena,
+    };
+    s.digest = digestOf(s);
+}
+
+/// Passes what a snapshot shows, resolved, to `ctx`, which has `int` and `bytes`.
+/// Equality, ordering and hashing all go through this, so they agree.
+fn visit(s: *const Snapshot, ctx: anytype) void {
+    ctx.int(s.cols);
+    ctx.int(s.rows);
+    ctx.int(s.cursor_x);
+    ctx.int(s.cursor_y);
+    ctx.int(@intFromEnum(s.cursor_shape));
+    ctx.int(@intFromBool(s.cursor_blink));
+    ctx.int(@as(u16, @bitCast(s.modes)));
+    ctx.int(@intFromEnum(s.mouse_event));
+    ctx.int(@intFromEnum(s.mouse_format));
+    ctx.bytes(s.title);
+    for (s.cells) |c| {
+        ctx.int(c.cp);
+        ctx.int(@as(u2, @intFromBool(c.wide)) | @as(u2, @intFromBool(c.tail)) << 1);
+        ctx.int(@as(u128, @bitCast(s.styles[c.style])));
+        ctx.int(c.extra_len);
+        for (s.extra[c.extra_start..][0..c.extra_len]) |cp| ctx.int(cp);
+        if (c.link == 0) {
+            ctx.int(0);
+        } else {
+            const l = s.links[c.link - 1];
+            switch (l.id) {
+                .explicit => |id| {
+                    ctx.int(1);
+                    ctx.bytes(id);
+                },
+                .implicit => |n| {
+                    ctx.int(2);
+                    ctx.int(n);
+                },
+            }
+            ctx.bytes(l.uri);
+        }
+    }
+}
+
+const Hasher = struct {
+    h: std.hash.Wyhash,
+
+    fn int(self: *Hasher, v: anytype) void {
+        const x: u128 = v;
+        self.h.update(std.mem.asBytes(&x));
+    }
+
+    fn bytes(self: *Hasher, b: []const u8) void {
+        self.int(b.len);
+        self.h.update(b);
+    }
+};
+
+fn digestOf(s: *const Snapshot) u64 {
+    var h: Hasher = .{ .h = .init(0) };
+    visit(s, &h);
+    return h.h.final();
+}
+
+/// Records a snapshot's values in order, for comparing with another's.
+const Recorder = struct {
+    list: *std.ArrayList(u8),
+    failed: bool = false,
+
+    fn int(self: *Recorder, v: anytype) void {
+        const x: u128 = v;
+        var buf: [16]u8 = undefined;
+        std.mem.writeInt(u128, &buf, x, .big);
+        self.list.appendSlice(allocator, &buf) catch {
+            self.failed = true;
+        };
+    }
+
+    fn bytes(self: *Recorder, b: []const u8) void {
+        self.int(b.len);
+        self.list.appendSlice(allocator, b) catch {
+            self.failed = true;
+        };
+    }
+};
+
+/// Returns whether `a` and `b` show the same thing.
+fn same(a: *const Snapshot, b: *const Snapshot) bool {
+    return a == b or (a.digest == b.digest and order(a, b) == .eq);
+}
+
+/// Orders two snapshots: by digest, then by what they show. Implements the
+/// `compare` callback. It cannot raise.
+fn order(a: *const Snapshot, b: *const Snapshot) std.math.Order {
+    if (a == b) return .eq;
+    if (a.digest != b.digest) return std.math.order(a.digest, b.digest);
+    var la: std.ArrayList(u8) = .empty;
+    defer la.deinit(allocator);
+    var lb: std.ArrayList(u8) = .empty;
+    defer lb.deinit(allocator);
+    var ra: Recorder = .{ .list = &la };
+    var rb: Recorder = .{ .list = &lb };
+    visit(a, &ra);
+    visit(b, &rb);
+    // Without the memory to look closer, equal digests are taken as equal.
+    if (ra.failed or rb.failed) return .eq;
+    return std.mem.order(u8, la.items, lb.items);
+}
+
+fn snapshotCompare(a: *const Snapshot, b: *const Snapshot) i32 {
+    return switch (order(a, b)) {
+        .lt => -1,
+        .eq => 0,
+        .gt => 1,
+    };
+}
+
+fn snapshotHash(s: *const Snapshot, _: usize) i32 {
+    return @truncate(@as(i64, @bitCast(s.digest)));
+}
+
+/// Returns the size of a snapshot as `[cols rows]`. Implements
+/// `(vt/size snapshot)`.
+fn sizeOf(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const s = try getSnapshot(argv, 0);
+    return wattle.tuple(&.{ wattle.number(@floatFromInt(s.cols)), wattle.number(@floatFromInt(s.rows)) });
+}
+
+/// Returns the text of each row of a snapshot, without trailing blanks, as
+/// a tuple of strings. Implements `(vt/text snapshot)`.
+///
+/// This function raises if memory runs out.
+fn text(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const s = try getSnapshot(argv, 0);
+    var rows: std.ArrayList(wattle.Value) = .empty;
+    defer rows.deinit(allocator);
+    var line: std.Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    for (0..s.rows) |y| {
+        line.clearRetainingCapacity();
+        const row = s.cells[y * s.cols ..][0..s.cols];
+        var end: usize = row.len;
+        while (end > 0 and row[end - 1].cp == 0) end -= 1;
+        for (row[0..end]) |c| {
+            if (c.tail) continue;
+            writeCell(&line.writer, s, c) catch return wattle.panic("out of memory");
+        }
+        rows.append(allocator, wattle.string(line.written())) catch return wattle.panic("out of memory");
+    }
+    return wattle.tuple(rows.items);
+}
+
+/// Returns the cursor of a snapshot as a map of `:x`, `:y` and `:visible`.
+/// Implements `(vt/cursor snapshot)`.
+fn cursorOf(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const s = try getSnapshot(argv, 0);
+    return wattle.mapOf(&.{
+        .{ .key = wattle.keyword("x"), .value = wattle.number(@floatFromInt(s.cursor_x)) },
+        .{ .key = wattle.keyword("y"), .value = wattle.number(@floatFromInt(s.cursor_y)) },
+        .{ .key = wattle.keyword("visible"), .value = wattle.boolean(s.modes.cursor_visible) },
+    });
+}
+
+/// Returns the title of a snapshot. Implements `(vt/title snapshot)`.
+fn titleOf(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const s = try getSnapshot(argv, 0);
+    return wattle.string(s.title);
+}
+
+// ==========================================================================
+// The diff
+// ==========================================================================
+
+const Writer = std.Io.Writer;
+
+/// Writes the codepoints of `c`, or a space for a blank cell.
+fn writeCell(w: *Writer, s: *const Snapshot, c: Cell) Writer.Error!void {
+    try writeCodepoint(w, if (c.cp == 0) ' ' else c.cp);
+    for (s.extra[c.extra_start..][0..c.extra_len]) |cp| try writeCodepoint(w, cp);
+}
+
+fn writeCodepoint(w: *Writer, cp: u21) Writer.Error!void {
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &buf) catch std.unicode.utf8Encode(0xfffd, &buf) catch unreachable;
+    try w.writeAll(buf[0..n]);
+}
+
+/// Writes the SGR parameters of a colour: `base` + 0-7 for the first eight
+/// palette colours, `bright` + 0-7 for the next eight, and the 256-colour or
+/// RGB form otherwise.
+fn writeColor(w: *Writer, color: Style.Color, base: u8, bright: u8, extended: u8) Writer.Error!void {
+    switch (color.value()) {
+        .none => {},
+        .palette => |i| if (i < 8)
+            try w.print(";{d}", .{base + i})
+        else if (i < 16)
+            try w.print(";{d}", .{bright + i - 8})
+        else
+            try w.print(";{d};5;{d}", .{ extended, i }),
+        .rgb => |c| try w.print(";{d};2;{d};{d};{d}", .{ extended, c.r, c.g, c.b }),
+    }
+}
+
+/// Writes SGR sequences that set the pen to `style` from any pen.
+///
+/// The attributes Mosh 1.4.0 understands come first, in one sequence. An
+/// underline other than a single one and an underline colour come after, in
+/// sequences of their own with colon-separated parameters: a parser that does
+/// not know them ignores the whole sequence rather than misreading a
+/// parameter (58;5;n would otherwise turn on blinking).
+fn writeStyle(w: *Writer, style: Style) Writer.Error!void {
+    const f = style.flags;
+    try w.writeAll("\x1b[0");
+    if (f.bold) try w.writeAll(";1");
+    if (f.faint) try w.writeAll(";2");
+    if (f.italic) try w.writeAll(";3");
+    if (f.underline != .none) try w.writeAll(";4");
+    if (f.blink) try w.writeAll(";5");
+    if (f.inverse) try w.writeAll(";7");
+    if (f.invisible) try w.writeAll(";8");
+    if (f.strikethrough) try w.writeAll(";9");
+    if (f.overline) try w.writeAll(";53");
+    try writeColor(w, style.fg_color, 30, 90, 38);
+    try writeColor(w, style.bg_color, 40, 100, 48);
+    try w.writeAll("m");
+    switch (f.underline) {
+        .none, .single => {},
+        .double => try w.writeAll("\x1b[4:2m"),
+        .curly => try w.writeAll("\x1b[4:3m"),
+        .dotted => try w.writeAll("\x1b[4:4m"),
+        .dashed => try w.writeAll("\x1b[4:5m"),
+    }
+    switch (style.underline_color.value()) {
+        .none => {},
+        .palette => |i| try w.print("\x1b[58:5:{d}m", .{i}),
+        .rgb => |c| try w.print("\x1b[58:2::{d}:{d}:{d}m", .{ c.r, c.g, c.b }),
+    }
+}
+
+/// Writes `bytes` without its control characters, so text from the program
+/// cannot end the sequence it is put in.
+fn writeClean(w: *Writer, bytes: []const u8) Writer.Error!void {
+    for (bytes) |b| if (b >= 0x20 and b != 0x7f) try w.writeByte(b);
+}
+
+fn writeLinkOpen(w: *Writer, link: Link) Writer.Error!void {
+    try w.writeAll("\x1b]8;");
+    switch (link.id) {
+        .explicit => |id| {
+            try w.writeAll("id=");
+            try writeClean(w, id);
+        },
+        .implicit => {},
+    }
+    try w.writeAll(";");
+    try writeClean(w, link.uri);
+    try w.writeAll("\x1b\\");
+}
+
+const link_close = "\x1b]8;;\x1b\\";
+
+fn writeMode(w: *Writer, mode: u16, set: bool) Writer.Error!void {
+    try w.print("\x1b[?{d}{c}", .{ mode, @as(u8, if (set) 'h' else 'l') });
+}
+
+/// Writes the cells of `s`.
+///
+/// Each row starts with a cursor position, and its trailing blanks are left
+/// to the clear before it. A link stays open from one cell to the next, even
+/// across rows, while the cells have the same one.
+fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
+    var pen: ?u16 = null;
+    var link: u16 = 0;
+    for (0..s.rows) |y| {
+        const row = s.cells[y * s.cols ..][0..s.cols];
+        var end: usize = row.len;
+        while (end > 0) : (end -= 1) {
+            const c = row[end - 1];
+            if (c.cp != 0 or c.tail or c.link != 0 or @as(u128, @bitCast(s.styles[c.style])) != 0) break;
+        }
+        if (end == 0) continue;
+        try w.print("\x1b[{d}H", .{y + 1});
+        for (row[0..end]) |c| {
+            if (c.tail) continue;
+            if (c.link != link) {
+                if (link != 0) try w.writeAll(link_close);
+                if (c.link != 0) try writeLinkOpen(w, s.links[c.link - 1]);
+                link = c.link;
+            }
+            if (pen == null or pen.? != c.style) {
+                try writeStyle(w, s.styles[c.style]);
+                pen = c.style;
+            }
+            try writeCell(w, s, c);
+        }
+    }
+    if (link != 0) try w.writeAll(link_close);
+    if (pen != null) try w.writeAll("\x1b[0m");
+}
+
+/// Writes the bytes that turn the client's screen from `old` into `new`.
+fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Error!void {
+    // From any pen and modes our own frames leave: no link, the default
+    // pen, absolute positions and no wrapping while painting.
+    try w.writeAll(link_close ++ "\x1b[0m\x1b[?6l\x1b[?7l\x1b[H\x1b[2J");
+    try writeRows(w, new_);
+
+    if (!std.mem.eql(u8, old.title, new_.title)) {
+        try w.writeAll("\x1b]0;");
+        try writeClean(w, new_.title);
+        try w.writeAll("\x07");
+    }
+
+    const m = new_.modes;
+    try writeMode(w, 1, m.cursor_keys);
+    try w.writeAll(if (m.keypad_keys) "\x1b=" else "\x1b>");
+    try writeMode(w, 5, m.reverse_colors);
+    try writeMode(w, 7, m.wraparound);
+    try writeMode(w, 2004, m.bracketed_paste);
+    inline for (.{ 9, 1000, 1002, 1003 }) |mode| try writeMode(w, mode, false);
+    switch (new_.mouse_event) {
+        .none => {},
+        .x10 => try writeMode(w, 9, true),
+        .normal => try writeMode(w, 1000, true),
+        .button => try writeMode(w, 1002, true),
+        .any => try writeMode(w, 1003, true),
+    }
+    inline for (.{ 1005, 1006, 1015, 1016 }) |mode| try writeMode(w, mode, false);
+    switch (new_.mouse_format) {
+        .x10 => {},
+        .utf8 => try writeMode(w, 1005, true),
+        .sgr => try writeMode(w, 1006, true),
+        .urxvt => try writeMode(w, 1015, true),
+        .sgr_pixels => try writeMode(w, 1016, true),
+    }
+    const blink = new_.cursor_blink;
+    const shape: u8 = switch (new_.cursor_shape) {
+        .default => 0,
+        .block => if (blink) 1 else 2,
+        .underline => if (blink) 3 else 4,
+        .bar => if (blink) 5 else 6,
+    };
+    try w.print("\x1b[{d} q", .{shape});
+    // Origin mode moves the cursor home, so it goes before the position.
+    // The client's scrolling region is the whole screen, so the position is
+    // the same either way.
+    try writeMode(w, 6, m.origin);
+    try writeMode(w, 25, m.cursor_visible);
+    try w.print("\x1b[{d};{d}H", .{ new_.cursor_y + 1, new_.cursor_x + 1 });
+}
+
+/// Returns the bytes that turn the client's screen from `old` into `new`, as
+/// a string, or an empty string if they show the same thing. Implements
+/// `(vt/diff old new)`.
+///
+/// The client must have the size of `new` before it applies them.
+///
+/// This function raises if memory runs out.
+fn diff(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 2);
+    const old = try getSnapshot(argv, 0);
+    const new_ = try getSnapshot(argv, 1);
+    if (same(old, new_)) return wattle.string("");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    writeDiff(&out.writer, old, new_) catch return wattle.panic("out of memory");
+    return wattle.string(out.written());
+}
+
+// ==========================================================================
+// The module entry point
+// ==========================================================================
+
 fn defs(env: *wattle.Env) wattle.Error!void {
-    wattle.nfuns(env, "vt", &.{});
+    wattle.nfuns(env, "vt", &.{
+        wattle.reg("new", &new, "(vt/new cols rows)",
+            \\Returns a new terminal of cols by rows, with no scrollback.
+        ),
+        wattle.reg("feed", &feed, "(vt/feed t bytes)",
+            \\Feeds the terminal bytes of the program's output.
+        ),
+        wattle.reg("resize", &resize, "(vt/resize t cols rows)",
+            \\Changes the terminal's size.
+        ),
+        wattle.reg("replies", &replies, "(vt/replies t)",
+            \\Returns the terminal's replies to queries since the last call,
+            \\for writing back to the program, and forgets them.
+        ),
+        wattle.reg("snapshot", &snapshot, "(vt/snapshot t)",
+            \\Returns an immutable snapshot of what the terminal shows. Two
+            \\snapshots that show the same thing are equal.
+        ),
+        wattle.reg("diff", &diff, "(vt/diff old new)",
+            \\Returns the bytes that turn a screen showing snapshot old into
+            \\one showing snapshot new, or an empty string if they are equal.
+            \\The screen must have the size of new first.
+        ),
+        wattle.reg("size", &sizeOf, "(vt/size snapshot)",
+            \\Returns the size of snapshot as [cols rows].
+        ),
+        wattle.reg("text", &text, "(vt/text snapshot)",
+            \\Returns the text of each row of snapshot, without trailing
+            \\blanks, as a tuple of strings.
+        ),
+        wattle.reg("cursor", &cursorOf, "(vt/cursor snapshot)",
+            \\Returns the cursor of snapshot as a map of :x, :y and :visible.
+        ),
+        wattle.reg("title", &titleOf, "(vt/title snapshot)",
+            \\Returns the title of snapshot.
+        ),
+    });
 }
 
 comptime {

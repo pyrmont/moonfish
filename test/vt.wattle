@@ -1,0 +1,113 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native module from the shared library that
+; `wattle build lib` writes, so build it first and run from the project root.
+(module/add-native "vt" (require "../zig-out/lib/libvt"))
+
+(import vt)
+
+(defn- term [bytes]
+  (def t (vt/new 20 5))
+  (vt/feed t bytes)
+  t)
+
+(defn- snap [bytes] (vt/snapshot (term bytes)))
+
+; Applies the diffs from a blank screen through each of snaps in turn to a
+; fresh terminal, as a client would, and returns its snapshot.
+(defn- replay [cols rows & snaps]
+  (def client (vt/new cols rows))
+  (var prev (vt/snapshot client))
+  (each s snaps
+    (vt/feed client (vt/diff prev s))
+    (set prev s))
+  (vt/snapshot client))
+
+(deftest feed-and-text
+  (def s (snap "hello\r\nworld"))
+  (is (== ["hello" "world" "" "" ""] (vt/text s)))
+  (is (== [20 5] (vt/size s)))
+  (is (== {:x 5 :y 1 :visible true} (vt/cursor s))))
+
+(deftest equal-snapshots
+  (def t (term "abc"))
+  (def a (vt/snapshot t))
+  (def b (vt/snapshot t))
+  (is (= a b))
+  (is (== "" (vt/diff a b)))
+  (vt/feed t "d")
+  (is (not= a (vt/snapshot t))))
+
+(deftest snapshots-do-not-change
+  (def t (term "abc"))
+  (def a (vt/snapshot t))
+  (vt/feed t "\e[2J\e[Hxyz")
+  (is (== "abc" (get (vt/text a) 0))))
+
+(deftest replies
+  (def t (term "\e[5n\e[6n"))
+  (is (== "\e[0n\e[1;1R" (vt/replies t)))
+  (is (== "" (vt/replies t)))
+  (vt/feed t "\e[c")
+  (is (string/has-prefix? "\e[?62" (vt/replies t))))
+
+(deftest resize
+  (def t (term "abc"))
+  (vt/resize t 30 10)
+  (is (== [30 10] (vt/size (vt/snapshot t))))
+  (is (thrown? (vt/resize t 0 10)))
+  (is (thrown? (vt/new 10 0))))
+
+(deftest title
+  (def s (snap "\e]2;my title\a"))
+  (is (== "my title" (vt/title s)))
+  (is (string/find "\e]0;my title\a" (vt/diff (snap "") s)))
+  ; The title is sent only when it changes.
+  (is (nil? (string/find "\e]0;" (vt/diff s (snap "\e]2;my title\ax"))))))
+
+(deftest osc8-passes-through
+  (def s (snap "\e]8;;https://example.com\e\\link\e]8;;\e\\ after"))
+  (def d (vt/diff (snap "") s))
+  (is (string/find "\e]8;;https://example.com\e\\\e[0mlink" d))
+  ; The link is closed after its cells and at the end of the frame.
+  (is (string/find "link\e]8;;\e\\" d)))
+
+(deftest osc8-explicit-id
+  (def s (snap "\e]8;id=x;https://a.test\e\\ab\e]8;;\e\\"))
+  (is (string/find "\e]8;id=x;https://a.test\e\\" (vt/diff (snap "") s))))
+
+(deftest sgr0-does-not-close-a-link
+  (def s (snap "\e]8;;https://a.test\e\\a\e[0mb\e]8;;\e\\c"))
+  (def d (vt/diff (snap "") s))
+  (is (string/find "\e]8;;https://a.test\e\\" d))
+  (is (= s (replay 20 5 s))))
+
+(deftest round-trip
+  (def screens
+    ["plain text\r\non two rows"
+     "\e[1;31mbold red\e[0m \e[4munder\e[24m \e[38;5;200mpal\e[38;2;1;2;3mrgb"
+     "\e[44m\e[2Kblue row\e[0m\r\n\e[7minverse\e[0m"
+     "wide: 日本語 and é"
+     "\e]8;;https://a.test\e\\one\e]8;;\e\\ \e]8;;https://b.test\e\\two\e]8;;\e\\"
+     "\e[4:3m\e[58:2::10:20:30mcurly\e[0m"
+     "\e[?1h\e=\e[?2004h\e[?1002h\e[?1006h\e[?25l\e[5 q\e[3;4H"
+     "\e[?1049halternate\e[2;2Hx"
+     "0123456789012345678901234567890"])
+  (each bytes screens
+    (def s (snap bytes))
+    (is (= s (replay 20 5 s)) bytes))
+  ; From one screen to another, not only from a blank one.
+  (def a (snap (screens 1)))
+  (def b (snap (screens 4)))
+  (is (= b (replay 20 5 a b))))
+
+(deftest modes
+  (def d (vt/diff (snap "") (snap "\e[?1h\e[?2004h\e[?1000h\e[?1006h")))
+  (each part ["\e[?1h" "\e[?2004h" "\e[?1000h" "\e[?1006h"]
+    (is (string/find part d) part)))
+
+(deftest alternate-screen-not-sent
+  (def d (vt/diff (snap "") (snap "\e[?1049hx")))
+  (is (nil? (string/find "1049" d))))
+
+(run-tests!)

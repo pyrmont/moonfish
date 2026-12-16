@@ -1,0 +1,108 @@
+; Protocol Buffers wire format, the subset Mosh's messages use: varints
+; (wire type 0) and length-delimited fields (wire type 2). Fields of the
+; fixed-width wire types (1 and 5) are skipped when decoding and never
+; encoded.
+;
+; A varint is decoded to an ordinary number, which is exact up to 2^53 - 1.
+; Mosh uses one larger value, UINT64_MAX, as the shutdown state number, and
+; it is decoded to and encoded from the keyword :shutdown. Any other varint above
+; 2^53 - 1 raises an error.
+
+(def max-safe
+  "The largest integer that a varint decodes to as a number."
+  (- (math/pow 2 53) 1))
+
+(def- shutdown-bytes
+  "UINT64_MAX as a varint: nine bytes of 0xff, then 0x01."
+  (string (string/repeat "\xff" 9) "\x01"))
+
+(defn push-varint!
+  """
+  Appends n, a non-negative integer no larger than `max-safe`, or :shutdown,
+  to buf as a varint. Returns buf.
+  """
+  [buf n]
+  (if (= :shutdown n)
+    (buffer/push! buf shutdown-bytes)
+    (do
+      (assertf (and (number? n) (= n (math/floor n)) (>= n 0) (<= n max-safe))
+               "cannot encode %q as a varint" n)
+      (var rest n)
+      (while (>= rest 128)
+        (buffer/push-byte! buf (+ 128 (% rest 128)))
+        (set rest (math/floor (/ rest 128))))
+      (buffer/push-byte! buf rest)))
+  buf)
+
+(defn push-varint-field!
+  "Appends field number field with the varint value n to buf. Returns buf."
+  [buf field n]
+  (push-varint! buf (* 8 field))
+  (push-varint! buf n))
+
+(defn push-bytes-field!
+  """
+  Appends field number field with the length-delimited value bytes to buf.
+  Returns buf.
+  """
+  [buf field bytes]
+  (push-varint! buf (+ 2 (* 8 field)))
+  (push-varint! buf (length bytes))
+  (buffer/push! buf bytes))
+
+(defn- read-varint
+  """
+  Returns [value next], the varint in bytes at index i and the index after
+  it. Raises if the varint is truncated, longer than ten bytes, or above
+  `max-safe` without being UINT64_MAX.
+  """
+  [bytes i]
+  (var value 0)
+  (var scale 1)
+  (var j i)
+  (var done false)
+  (while (not done)
+    (assertf (< j (length bytes)) "truncated varint at byte %d" i)
+    (assertf (< (- j i) 10) "varint at byte %d is longer than ten bytes" i)
+    (def b (get bytes j))
+    (+= value (* scale (% b 128)))
+    (*= scale 128)
+    (++ j)
+    (when (< b 128) (set done true)))
+  (cond
+    (<= value max-safe) [value j]
+    (= shutdown-bytes (string/slice bytes i j)) [:shutdown j]
+    (errorf "varint at byte %d is larger than 2^53 - 1" i)))
+
+(defn fields
+  """
+  Returns the fields of bytes, an encoded message, as a vector of [field
+  value] pairs in the order they appear. A varint field's value is a number
+  or :shutdown, and a length-delimited field's value is a string. Fields of
+  other wire types are left out. Raises if bytes is not a well-formed
+  message.
+  """
+  [bytes]
+  (def out ![])
+  (var i 0)
+  (while (< i (length bytes))
+    (def [tag after-tag] (read-varint bytes i))
+    (assertf (number? tag) "invalid tag at byte %d" i)
+    (def field (math/floor (/ tag 8)))
+    (def wire (% tag 8))
+    (set i after-tag)
+    (case wire
+      0 (let [[value next] (read-varint bytes i)]
+          (array/push! out [field value])
+          (set i next))
+      1 (+= i 8)
+      2 (let [[len start] (read-varint bytes i)
+              end (+ start len)]
+          (assertf (and (number? len) (<= end (length bytes)))
+                   "truncated field %d at byte %d" field i)
+          (array/push! out [field (string/slice bytes start end)])
+          (set i end))
+      5 (+= i 4)
+      (errorf "unsupported wire type %d at byte %d" wire i))
+    (assertf (<= i (length bytes)) "truncated field %d" field))
+  (vec out))

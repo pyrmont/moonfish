@@ -1,8 +1,12 @@
 ; Hexadecimal encoding for tests, so byte fixtures can be written as text.
 
 (defn decode
-  "Returns the bytes that s, a string of hexadecimal digit pairs, encodes."
-  [s]
+  """
+  Returns the bytes that s, a string of hexadecimal digit pairs, encodes.
+  Spaces in s are ignored, so a fixture can be split into its parts.
+  """
+  [hex]
+  (def s (string/replace-all " " "" hex))
   (assertf (even? (length s)) "odd number of hex digits: %s" s)
   (def b !"")
   (var i 0)

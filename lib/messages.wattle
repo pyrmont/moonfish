@@ -1,0 +1,149 @@
+; Mosh's three messages: the Instruction that every fragment carries, and
+; the two diffs an Instruction holds, UserMessage from the client and
+; HostMessage from the server.
+;
+; An Instruction is a map with :protocol-version, :old-num, :new-num,
+; :ack-num, :throwaway-num, :diff and :chaff. A state number may be
+; :shutdown, which is UINT64_MAX on the wire.
+;
+; A diff is a vector of events, one per instruction in the message:
+;
+; - {:type :keystroke :bytes b}           UserMessage extension 2
+; - {:type :resize :width w :height h}    extension 3 of either message
+; - {:type :hostbytes :bytes b}           HostMessage extension 2
+; - {:type :echo-ack :num n}              HostMessage extension 7
+
+(import ./protobuf)
+
+(def protocol-version
+  "The protocol version Mosh's Instruction carries."
+  2)
+
+(def- instruction-fields
+  [[1 :protocol-version] [2 :old-num] [3 :new-num] [4 :ack-num]
+   [5 :throwaway-num]])
+
+(defn encode-instruction
+  """
+  Returns inst, an Instruction map, encoded as a string. The state numbers
+  default to 0 and :protocol-version to `protocol-version`. :diff and :chaff
+  are written only when they are present, even if empty.
+  """
+  [inst]
+  (def buf !"")
+  (each [field key] instruction-fields
+    (protobuf/push-varint-field! buf field
+                                 (get inst key (if (= key :protocol-version) protocol-version 0))))
+  (when-let [diff (get inst :diff)]
+    (protobuf/push-bytes-field! buf 6 diff))
+  (when-let [chaff (get inst :chaff)]
+    (protobuf/push-bytes-field! buf 7 chaff))
+  (string buf))
+
+(defn decode-instruction
+  """
+  Returns bytes, an encoded Instruction, as a map. A missing state number is
+  0, and a missing :diff or :chaff is left out, so the map encodes back to
+  the same bytes. Raises if bytes is
+  not a well-formed message or its protocol version is not
+  `protocol-version`.
+  """
+  [bytes]
+  (def out !{:old-num 0 :new-num 0 :ack-num 0 :throwaway-num 0})
+  (each [field value] (protobuf/fields bytes)
+    (case field
+      1 (put! out :protocol-version value)
+      2 (put! out :old-num value)
+      3 (put! out :new-num value)
+      4 (put! out :ack-num value)
+      5 (put! out :throwaway-num value)
+      6 (put! out :diff value)
+      7 (put! out :chaff value)))
+  (def version (get out :protocol-version))
+  (assertf (= protocol-version version) "unsupported protocol version %q" version)
+  (freeze out))
+
+(defn- field-value
+  "Returns the value of the last field numbered field in bytes, or missing."
+  [bytes field missing]
+  (var out missing)
+  (each [f v] (protobuf/fields bytes)
+    (when (= f field) (set out v)))
+  out)
+
+(defn- encode-event
+  "Returns event, a diff event map, as an encoded instruction."
+  [event]
+  (def inner !"")
+  (def buf !"")
+  (case (get event :type)
+    :keystroke (do
+                 (protobuf/push-bytes-field! inner 4 (get event :bytes))
+                 (protobuf/push-bytes-field! buf 2 inner))
+    :hostbytes (do
+                 (protobuf/push-bytes-field! inner 4 (get event :bytes))
+                 (protobuf/push-bytes-field! buf 2 inner))
+    :resize (do
+              (protobuf/push-varint-field! inner 5 (get event :width))
+              (protobuf/push-varint-field! inner 6 (get event :height))
+              (protobuf/push-bytes-field! buf 3 inner))
+    :echo-ack (do
+                (protobuf/push-varint-field! inner 8 (get event :num))
+                (protobuf/push-bytes-field! buf 7 inner))
+    (errorf "unknown event type %q" (get event :type)))
+  buf)
+
+(defn- encode-diff [events]
+  (def buf !"")
+  (each event events
+    (protobuf/push-bytes-field! buf 1 (encode-event event)))
+  (string buf))
+
+(defn- decode-diff
+  """
+  Returns the events of bytes, an encoded UserMessage or HostMessage.
+  bytes-type is the event type extension 2 decodes to. An extension the
+  message does not use is left out.
+  """
+  [bytes bytes-type]
+  (def out ![])
+  (each [field instruction] (protobuf/fields bytes)
+    (when (= 1 field)
+      (assertf (string? instruction) "instruction is not a message")
+      (each [ext body] (protobuf/fields instruction)
+        (case ext
+          2 (array/push! out {:type bytes-type :bytes (field-value body 4 "")})
+          3 (array/push! out {:type :resize
+                              :width (field-value body 5 0)
+                              :height (field-value body 6 0)})
+          7 (when (= :hostbytes bytes-type)
+              (array/push! out {:type :echo-ack :num (field-value body 8 0)}))))))
+  (vec out))
+
+(defn encode-user-message
+  "Returns events, keystroke and resize events, as an encoded UserMessage."
+  [events]
+  (encode-diff events))
+
+(defn decode-user-message
+  """
+  Returns the keystroke and resize events of bytes, an encoded UserMessage.
+  """
+  [bytes]
+  (decode-diff bytes :keystroke))
+
+(defn encode-host-message
+  """
+  Returns events, hostbytes, resize and echo-ack events, as an encoded
+  HostMessage.
+  """
+  [events]
+  (encode-diff events))
+
+(defn decode-host-message
+  """
+  Returns the hostbytes, resize and echo-ack events of bytes, an encoded
+  HostMessage.
+  """
+  [bytes]
+  (decode-diff bytes :hostbytes))

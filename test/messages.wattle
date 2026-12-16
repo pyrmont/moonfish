@@ -1,0 +1,81 @@
+(import ../deps/gum/test :prefix "")
+
+(import ../lib/messages)
+(import ../res/helpers/hex)
+(import ../res/helpers/fixtures)
+
+(def- moshi (fixtures/moshi))
+
+(deftest moshi-instruction
+  (def inst {:protocol-version 2 :old-num 1 :new-num 300 :ack-num 2
+             :throwaway-num 1 :diff (hex/decode "0908")})
+  (is (== inst (messages/decode-instruction (moshi :instruction))))
+  (is (== (moshi :instruction) (messages/encode-instruction inst))))
+
+(deftest moshi-instruction-shutdown
+  (def inst {:protocol-version 2 :old-num 0 :new-num :shutdown :ack-num 0
+             :throwaway-num 0})
+  (is (== inst (messages/decode-instruction (moshi :instruction_shutdown))))
+  (is (== (moshi :instruction_shutdown) (messages/encode-instruction inst))))
+
+(deftest instruction-defaults
+  ; Version 2 and four zero state numbers, with no diff unless one is given.
+  (is (== "08021000180020002800" (hex/encode (messages/encode-instruction {}))))
+  (is (== (hex/decode "0802100018002000280032 00")
+          (messages/encode-instruction {:diff ""}))))
+
+(deftest instruction-refuses-other-versions
+  (is (thrown? (messages/decode-instruction (hex/decode "0803"))))
+  (is (thrown? (messages/decode-instruction (hex/decode "1001")))))
+
+(def- a {:type :keystroke :bytes "a"})
+(def- r80 {:type :resize :width 80 :height 24})
+
+(deftest moshi-user-messages
+  (each [name events] [[:user_keystroke_a [a]]
+                       [:user_resize_80x24 [r80]]
+                       [:user_keystroke_a_resize_80x24 [a r80]]]
+    (is (== events (messages/decode-user-message (moshi name))))
+    (is (== (moshi name) (messages/encode-user-message events)))))
+
+(def- hi {:type :hostbytes :bytes "hi"})
+(def- r100 {:type :resize :width 100 :height 30})
+(def- ack42 {:type :echo-ack :num 42})
+
+(deftest moshi-host-messages
+  (each [name events] [[:host_hostbytes_hi [hi]]
+                       [:host_resize_100x30 [r100]]
+                       [:host_echo_ack_42 [ack42]]
+                       [:host_hi_resize_echo [hi r100 ack42]]]
+    (is (== events (messages/decode-host-message (moshi name))))
+    (is (== (moshi name) (messages/encode-host-message events)))))
+
+(deftest moshi-server-instruction
+  (def inst (messages/decode-instruction (moshi :xchg_3_server_instruction)))
+  (is (== [hi] (messages/decode-host-message (inst :diff)))))
+
+; Every instruction of the mosh-server 1.4.0 session decodes and encodes back
+; to the same bytes, chaff included, and its diff decodes as the capture's
+; comments describe.
+(def- session (get (fixtures/session) :datagrams))
+
+(deftest mosh-server-session-instructions
+  (each d session
+    (def inst (messages/decode-instruction (d :instruction)))
+    (is (== (d :instruction) (messages/encode-instruction inst)))
+    (is (string? (inst :chaff)))))
+
+(deftest mosh-server-session-diffs
+  (defn inst [i] (messages/decode-instruction (get-in session [i :instruction])))
+  ; c2s seq 0: the client's first state, a resize.
+  (is (== [r80] (messages/decode-user-message ((inst 0) :diff))))
+  ; s2c seq 1: echo ack 1, then a newline.
+  (is (== [{:type :echo-ack :num 1} {:type :hostbytes :bytes "\n"}]
+          (messages/decode-host-message ((inst 2) :diff))))
+  ; c2s seq 2: the keystrokes a and CR.
+  (is (== [{:type :keystroke :bytes "a\r"}]
+          (messages/decode-user-message ((inst 4) :diff))))
+  ; c2s seq 4: shutdown.
+  (is (== :shutdown ((inst 8) :new-num))))
+
+(run-tests!)

@@ -1,0 +1,49 @@
+(import ../deps/gum/test :prefix "")
+
+(import ../lib/protobuf)
+(import ../res/helpers/hex)
+
+(defn- varint [n] (hex/encode (protobuf/push-varint! !"" n)))
+
+(deftest varint-encoding
+  (is (== "00" (varint 0)))
+  (is (== "7f" (varint 127)))
+  (is (== "8001" (varint 128)))
+  (is (== "ac02" (varint 300)))
+  (is (== "ffffffffffffff0f" (varint protobuf/max-safe)))
+  (is (== "ffffffffffffffffff01" (varint :shutdown))))
+
+(deftest varint-refusals
+  (is (thrown? (varint -1)))
+  (is (thrown? (varint 1.5)))
+  (is (thrown? (varint (+ 1 protobuf/max-safe))))
+  (is (thrown? (varint "1"))))
+
+(deftest fields-round-trip
+  (def buf !"")
+  (protobuf/push-varint-field! buf 1 2)
+  (protobuf/push-varint-field! buf 3 300)
+  (protobuf/push-varint-field! buf 3 :shutdown)
+  (protobuf/push-bytes-field! buf 6 "hi")
+  (protobuf/push-bytes-field! buf 7 "")
+  (is (== [[1 2] [3 300] [3 :shutdown] [6 "hi"] [7 ""]] (protobuf/fields buf))))
+
+(deftest fields-largest-number
+  (is (== [[1 protobuf/max-safe]] (protobuf/fields (hex/decode "08ffffffffffffff0f")))))
+
+(deftest fields-skip-fixed-width
+  ; Field 2 as a fixed64 and field 3 as a fixed32, between two varints.
+  (is (== [[1 1] [4 4]]
+          (protobuf/fields (hex/decode "0801110102030405060708 1d01020304 2004")))))
+
+(deftest fields-refusals
+  ; 2^53, a varint above 2^53 - 1 that is not UINT64_MAX.
+  (is (thrown? (protobuf/fields (hex/decode "08 8080808080808010"))))
+  ; Truncated varint, truncated length-delimited field, eleven-byte varint.
+  (is (thrown? (protobuf/fields (hex/decode "0880"))))
+  (is (thrown? (protobuf/fields (hex/decode "320568"))))
+  (is (thrown? (protobuf/fields (hex/decode "08 ffffffffffffffffffff01"))))
+  ; Wire types 3 and 4 (groups) are not supported.
+  (is (thrown? (protobuf/fields (hex/decode "0b")))))
+
+(run-tests!)

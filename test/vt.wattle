@@ -150,7 +150,19 @@
 (deftest typing-sends-the-change
   (def d (last-diff 20 5 "$ ec" "h"))
   (is (nil? (string/find "\e[2J" d)))
-  (is (string/has-prefix? "\e]8;;\e\\\e[0m\e[?6l\e[?7l\e[1;5Hh" d)))
+  ; Only the wrapping that painting turns off is a mode the frame sends.
+  (is (== "\e[?7l\e[1;5Hh\e[?7h\e[1;6H" d)))
+
+(deftest unchanged-modes-not-sent
+  (def setup "\e[?1h\e[?2004h\e[?1002h\e[?1006h\e[5 q\e[?1004h$ ")
+  (def d (last-diff 20 5 setup "x"))
+  (each part ["\e[?1h" "\e[?2004h" "\e[?1002" "\e[?1006" " q" "\e[?12" "\e[?1004" "\e[?25" "\e[0m" "\e]8"]
+    (is (nil? (string/find part d)) part))
+  (check-diffs 20 5 setup "x" "\e[?1002l\e[?1003hy" "\e[?1006l\e[?1015h\e[?6h\e[2;3r" "\e[?7l\e[?25l\e[?5hz"))
+
+(deftest cursor-move-sends-only-the-cursor
+  (is (== "\e[1;2H" (last-diff 20 5 "abc" "\e[1;2H")))
+  (is (== "\e[?25l" (last-diff 20 5 "abc" "\e[?25l"))))
 
 (deftest erasing-a-row
   (def d (last-diff 20 5 "one\r\ntwo\r\nthree" "\e[2;1H\e[2K"))

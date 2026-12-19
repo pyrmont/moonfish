@@ -9,7 +9,8 @@ Zig. It works with stock `mosh-client` and with other Mosh clients.
 [Wattle]: https://github.com/pyrmont/wattle
 
 Moonfish is in development. It runs sessions with stock `mosh-client`;
-its diffs are full repaints for now.
+each update sends whichever is shortest: a full repaint, the changed cells,
+or a scroll followed by the changed cells.
 
 ## Using
 

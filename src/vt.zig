@@ -816,11 +816,13 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
 /// What a diff body can fail with.
 const DiffError = Writer.Error || std.mem.Allocator.Error;
 
-/// Starts every frame from any pen and modes our own frames leave: no link,
-/// the default pen, absolute positions and no wrapping while painting.
-const frame_start = link_close ++ "\x1b[0m\x1b[?6l\x1b[?7l";
 
 /// Writes the bytes that turn the client's screen from `old` into `new`.
+///
+/// The client shows `old` exactly, with no link open and the default pen,
+/// as every frame leaves it, so a mode is written only when it changes.
+/// Cells are painted with absolute positions and no wrapping, so origin mode
+/// and wrapping are reset first if `old` has them set.
 ///
 /// When the sizes match, this is the shortest of three bodies: a full
 /// repaint, the changed cells, and a scroll followed by the cells it leaves
@@ -856,58 +858,92 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!
         }
     }
 
-    try w.writeAll(frame_start);
-    try w.writeAll(best.written());
-    try writeTail(w, old, new_);
+    // A body of no cells leaves the client's screen as it is.
+    const painted = old.cols != new_.cols or old.rows != new_.rows or !cellsEql(old, new_);
+    var origin = old.modes.origin;
+    var wraparound = old.modes.wraparound;
+    if (painted) {
+        if (origin) try writeMode(w, 6, false);
+        if (wraparound) try writeMode(w, 7, false);
+        origin = false;
+        wraparound = false;
+        try w.writeAll(best.written());
+    }
+    try writeTail(w, old, new_, painted, origin, wraparound);
 }
 
-/// Writes the title if it changed, then the modes and the cursor.
-fn writeTail(w: *Writer, old: *const Snapshot, new_: *const Snapshot) Writer.Error!void {
+/// Returns whether `a` and `b`, of the same size, have the same cells.
+fn cellsEql(a: *const Snapshot, b: *const Snapshot) bool {
+    for (0..a.rows) |y| if (!rowEql(a, y, b, y)) return false;
+    return true;
+}
+
+/// Writes the title, the modes and the cursor where they differ from `old`.
+/// `origin` and `wraparound` are those modes on the client after the body,
+/// and `painted` says whether the body moved the cursor.
+fn writeTail(w: *Writer, old: *const Snapshot, new_: *const Snapshot, painted: bool, origin: bool, wraparound: bool) Writer.Error!void {
     if (!std.mem.eql(u8, old.title, new_.title)) {
         try w.writeAll("\x1b]0;");
         try writeClean(w, new_.title);
         try w.writeAll("\x07");
     }
 
+    const o = old.modes;
     const m = new_.modes;
-    try writeMode(w, 1, m.cursor_keys);
-    try w.writeAll(if (m.keypad_keys) "\x1b=" else "\x1b>");
-    try writeMode(w, 5, m.reverse_colors);
-    try writeMode(w, 7, m.wraparound);
-    try writeMode(w, 2004, m.bracketed_paste);
-    try writeMode(w, 1004, m.focus_event);
-    inline for (.{ 9, 1000, 1002, 1003 }) |mode| try writeMode(w, mode, false);
-    switch (new_.mouse_event) {
-        .none => {},
-        .x10 => try writeMode(w, 9, true),
-        .normal => try writeMode(w, 1000, true),
-        .button => try writeMode(w, 1002, true),
-        .any => try writeMode(w, 1003, true),
+    if (o.cursor_keys != m.cursor_keys) try writeMode(w, 1, m.cursor_keys);
+    if (o.keypad_keys != m.keypad_keys) try w.writeAll(if (m.keypad_keys) "\x1b=" else "\x1b>");
+    if (o.reverse_colors != m.reverse_colors) try writeMode(w, 5, m.reverse_colors);
+    if (wraparound != m.wraparound) try writeMode(w, 7, m.wraparound);
+    if (o.bracketed_paste != m.bracketed_paste) try writeMode(w, 2004, m.bracketed_paste);
+    if (o.focus_event != m.focus_event) try writeMode(w, 1004, m.focus_event);
+    if (old.mouse_event != new_.mouse_event) {
+        if (mouseEventMode(old.mouse_event)) |mode| try writeMode(w, mode, false);
+        if (mouseEventMode(new_.mouse_event)) |mode| try writeMode(w, mode, true);
     }
-    inline for (.{ 1005, 1006, 1015, 1016 }) |mode| try writeMode(w, mode, false);
-    switch (new_.mouse_format) {
-        .x10 => {},
-        .utf8 => try writeMode(w, 1005, true),
-        .sgr => try writeMode(w, 1006, true),
-        .urxvt => try writeMode(w, 1015, true),
-        .sgr_pixels => try writeMode(w, 1016, true),
+    if (old.mouse_format != new_.mouse_format) {
+        if (mouseFormatMode(old.mouse_format)) |mode| try writeMode(w, mode, false);
+        if (mouseFormatMode(new_.mouse_format)) |mode| try writeMode(w, mode, true);
     }
     const blink = new_.cursor_blink;
-    const shape: u8 = switch (new_.cursor_shape) {
-        .default => 0,
-        .block => if (blink) 1 else 2,
-        .underline => if (blink) 3 else 4,
-        .bar => if (blink) 5 else 6,
-    };
-    try w.print("\x1b[{d} q", .{shape});
-    // The default shape carries no blink, so blink is also sent as mode 12.
-    try writeMode(w, 12, blink);
+    if (old.cursor_shape != new_.cursor_shape or old.cursor_blink != blink) {
+        const shape: u8 = switch (new_.cursor_shape) {
+            .default => 0,
+            .block => if (blink) 1 else 2,
+            .underline => if (blink) 3 else 4,
+            .bar => if (blink) 5 else 6,
+        };
+        try w.print("\x1b[{d} q", .{shape});
+        // The default shape carries no blink, so blink is also sent as mode 12.
+        try writeMode(w, 12, blink);
+    }
     // Origin mode moves the cursor home, so it goes before the position.
     // The client's scrolling region is the whole screen, so the position is
     // the same either way.
-    try writeMode(w, 6, m.origin);
-    try writeMode(w, 25, m.cursor_visible);
-    try w.print("\x1b[{d};{d}H", .{ new_.cursor_y + 1, new_.cursor_x + 1 });
+    const homed = origin != m.origin;
+    if (homed) try writeMode(w, 6, m.origin);
+    if (o.cursor_visible != m.cursor_visible) try writeMode(w, 25, m.cursor_visible);
+    if (painted or homed or old.cursor_x != new_.cursor_x or old.cursor_y != new_.cursor_y)
+        try w.print("\x1b[{d};{d}H", .{ new_.cursor_y + 1, new_.cursor_x + 1 });
+}
+
+fn mouseEventMode(e: MouseEvent) ?u16 {
+    return switch (e) {
+        .none => null,
+        .x10 => 9,
+        .normal => 1000,
+        .button => 1002,
+        .any => 1003,
+    };
+}
+
+fn mouseFormatMode(f: MouseFormat) ?u16 {
+    return switch (f) {
+        .x10 => null,
+        .utf8 => 1005,
+        .sgr => 1006,
+        .urxvt => 1015,
+        .sgr_pixels => 1016,
+    };
 }
 
 // --------------------------------------------------------------------------

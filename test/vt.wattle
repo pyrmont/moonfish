@@ -69,6 +69,13 @@
   (vt/feed t "\e[2J\e[Hxyz")
   (is (== "abc" (get (vt/text a) 0))))
 
+(deftest allocated
+  (def t (term "abc"))
+  (def before (vt/allocated))
+  (vt/snapshot t)
+  ; At least the 100 cells of a 20x5 screen.
+  (is (< (+ before 100) (vt/allocated))))
+
 (deftest replies
   (def t (term "\e[5n\e[6n"))
   (is (== "\e[0n\e[1;1R" (vt/replies t)))

@@ -55,6 +55,11 @@ const Scratch = struct {
 
 threadlocal var scratch: Scratch = .{};
 
+/// The bytes snapshots have allocated, in all. Wattle's collector counts only
+/// a snapshot's header, so a program that takes many snapshots reads this to
+/// decide when to collect.
+threadlocal var snapshot_bytes: usize = 0;
+
 /// Empties `list` for reuse, keeping its capacity.
 fn resetList(list: *std.ArrayList(u8)) void {
     list.clearRetainingCapacity();
@@ -439,6 +444,7 @@ fn snapshot(argv: []wattle.Value) wattle.Error!wattle.Value {
         s.* = emptySnapshot(s.arena);
         return wattle.panic("out of memory");
     };
+    snapshot_bytes +|= @sizeOf(Snapshot) + s.arena.queryCapacity();
     return wattle.abstract(s);
 }
 
@@ -648,6 +654,13 @@ fn text(argv: []wattle.Value) wattle.Error!wattle.Value {
         rows.append(allocator, wattle.string(line.written())) catch return wattle.panic("out of memory");
     }
     return wattle.tuple(rows.items);
+}
+
+/// Returns the bytes snapshots have allocated, in all. Implements
+/// `(vt/allocated)`.
+fn allocated(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 0);
+    return wattle.number(@floatFromInt(snapshot_bytes));
 }
 
 /// Returns the cursor of a snapshot as a map of `:x`, `:y` and `:visible`.
@@ -1269,6 +1282,11 @@ fn defs(env: *wattle.Env) wattle.Error!void {
         ),
         wattle.reg("title", &titleOf, "(vt/title snapshot)",
             \\Returns the title of snapshot.
+        ),
+        wattle.reg("allocated", &allocated, "(vt/allocated)",
+            \\Returns the bytes snapshots have allocated, in all. The garbage
+            \\collector counts only a small part of each snapshot, so a
+            \\program that takes many should collect when this has grown.
         ),
     });
 }

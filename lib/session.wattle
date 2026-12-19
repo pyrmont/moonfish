@@ -39,6 +39,15 @@
   "The largest number of columns or rows a client may resize the screen to."
   1000)
 
+(def collect-after
+  """
+  How many bytes snapshots may allocate before the session collects
+  garbage. The collector counts only a small part of each snapshot, so
+  without this a session under flooding output holds many megabytes of
+  snapshots it no longer needs.
+  """
+  (* 16 1024 1024))
+
 (defn screen-diff
   """
   Returns the encoded HostMessage that turns old into new, two screen
@@ -129,6 +138,7 @@
   ; oldest first, not yet acknowledged as echoed.
   (def echoes ![])
   (var last-remote 0)
+  (var collected-at (vt/allocated))
 
   (defn write-pending! []
     (unless (empty? pending)
@@ -209,7 +219,10 @@
         (set screen {:snapshot (if dirty? (vt/snapshot term) (screen :snapshot))
                      :echo-ack ack})
         (set dirty? false)
-        (transport/set-current! t screen))
+        (transport/set-current! t screen)
+        (when (> (- (vt/allocated) collected-at) collect-after)
+          (gccollect)
+          (set collected-at (vt/allocated))))
       (each [datagram addr] (transport/tick! t now)
         (try (:send-to sock addr datagram) ([_] nil)))))
 

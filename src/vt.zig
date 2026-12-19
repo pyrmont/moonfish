@@ -39,6 +39,32 @@ const MouseFormat = @FieldType(@FieldType(Terminal, "flags"), "mouse_format");
 
 const allocator = std.heap.smp_allocator;
 
+/// Buffers reused across calls rather than grown and freed each time. Zig's
+/// `smp_allocator` does not reclaim a buffer that grew and was then freed:
+/// freeing one per frame leaked about the size of each frame. In the static
+/// musl build, `c_allocator` leaked the same amount. The buffers are never
+/// freed, even after a very large screen, because freeing one leaks too; each
+/// holds at most the largest frame so far.
+const Scratch = struct {
+    order_a: std.ArrayList(u8) = .empty,
+    order_b: std.ArrayList(u8) = .empty,
+    out: std.Io.Writer.Allocating = .init(allocator),
+    best: std.Io.Writer.Allocating = .init(allocator),
+    body: std.Io.Writer.Allocating = .init(allocator),
+};
+
+threadlocal var scratch: Scratch = .{};
+
+/// Empties `list` for reuse, keeping its capacity.
+fn resetList(list: *std.ArrayList(u8)) void {
+    list.clearRetainingCapacity();
+}
+
+/// Empties `w` for reuse, keeping its capacity.
+fn resetWriter(w: *std.Io.Writer.Allocating) void {
+    w.clearRetainingCapacity();
+}
+
 /// The most reply bytes held for `vt/replies`. A program that floods the
 /// terminal with queries while nobody drains them loses the excess.
 const max_replies = 64 * 1024;
@@ -566,12 +592,12 @@ fn same(a: *const Snapshot, b: *const Snapshot) bool {
 fn order(a: *const Snapshot, b: *const Snapshot) std.math.Order {
     if (a == b) return .eq;
     if (a.digest != b.digest) return std.math.order(a.digest, b.digest);
-    var la: std.ArrayList(u8) = .empty;
-    defer la.deinit(allocator);
-    var lb: std.ArrayList(u8) = .empty;
-    defer lb.deinit(allocator);
-    var ra: Recorder = .{ .list = &la };
-    var rb: Recorder = .{ .list = &lb };
+    const la = &scratch.order_a;
+    const lb = &scratch.order_b;
+    defer resetList(la);
+    defer resetList(lb);
+    var ra: Recorder = .{ .list = la };
+    var rb: Recorder = .{ .list = lb };
     visit(a, &ra);
     visit(b, &rb);
     // Without the memory to look closer, equal digests are taken as equal.
@@ -788,8 +814,10 @@ const frame_start = link_close ++ "\x1b[0m\x1b[?6l\x1b[?7l";
 /// changed. A resize always gets a full repaint, because the client may
 /// reflow its screen as it resizes.
 fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!void {
-    var best: std.Io.Writer.Allocating = .init(allocator);
-    defer best.deinit();
+    var best = &scratch.best;
+    var body = &scratch.body;
+    defer resetWriter(best);
+    defer resetWriter(body);
     try best.writer.writeAll("\x1b[H\x1b[2J");
     try writeRows(&best.writer, new_);
 
@@ -800,13 +828,10 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!
         const src = try allocator.alloc(?u16, new_.rows);
         defer allocator.free(src);
 
-        var body: std.Io.Writer.Allocating = .init(allocator);
-        defer body.deinit();
-
         for (src, 0..) |*r, y| r.* = @intCast(y);
         try markChanges(paint, old, new_, src);
         try writeChanges(&body.writer, new_, paint);
-        if (body.written().len < best.written().len) std.mem.swap(std.Io.Writer.Allocating, &best, &body);
+        if (body.written().len < best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
 
         if (findScroll(old, new_)) |scroll| {
             body.clearRetainingCapacity();
@@ -814,7 +839,7 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!
             try markChanges(paint, old, new_, src);
             try scroll.write(&body.writer);
             try writeChanges(&body.writer, new_, paint);
-            if (body.written().len < best.written().len) std.mem.swap(std.Io.Writer.Allocating, &best, &body);
+            if (body.written().len < best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
         }
     }
 
@@ -1198,8 +1223,8 @@ fn diff(argv: []wattle.Value) wattle.Error!wattle.Value {
     const old = try getSnapshot(argv, 0);
     const new_ = try getSnapshot(argv, 1);
     if (same(old, new_)) return wattle.string("");
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
+    const out = &scratch.out;
+    defer resetWriter(out);
     writeDiff(&out.writer, old, new_) catch return wattle.panic("out of memory");
     return wattle.string(out.written());
 }

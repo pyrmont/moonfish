@@ -107,6 +107,21 @@
       (send! c)))
   (is (string/find "link" seen)))
 
+(deftest copies-reach-the-client
+  (def s (start-session {} (string "stty -echo; echo ready; read line;"
+                                "printf '\\033]52;;aGVsbG8=\\007'; sleep 5")))
+  (def c (new-client (s :conn)))
+  (send! c [{:type :resize :width 40 :height 10}])
+  (until! c (shows? "ready"))
+  (send! c [{:type :keystroke :bytes "\r"}])
+  ; The client's own emulator records the copy, so a diff from a blank screen
+  ; contains it.
+  (defn copied? [c]
+    (string/find "\e]52;c;aGVsbG8=\a"
+                 (vt/diff (vt/snapshot (vt/new 40 10)) (vt/snapshot (c :vt)))))
+  (until! c copied?)
+  (is (copied? c)))
+
 (deftest client-shutdown
   (def s (start-session {} "sleep 10"))
   (def c (new-client (s :conn)))

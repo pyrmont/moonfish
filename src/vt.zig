@@ -7,15 +7,16 @@
 //! PTY.
 //!
 //! `vt/snapshot` copies what the client has to show: the cells of the active
-//! screen, the cursor, the title and the modes that change how the client
-//! encodes input. A snapshot does not change afterwards, so the transport can
-//! keep the ones the client may still diff from. Two snapshots of the same
-//! screen are `=`, so the transport can tell when nothing changed.
+//! screen, the cursor, the title, the modes that change how the client
+//! encodes input, and the last text copied to the clipboard. A snapshot does
+//! not change afterwards, so the transport can keep the ones the client may
+//! still diff from. Two snapshots of the same screen with no copy between
+//! them are `=`, so the transport can tell when nothing changed.
 //!
 //! `vt/diff` returns the bytes that turn the client's screen from one
 //! snapshot into another: the shortest of a full repaint, the changed cells,
-//! and a scroll followed by the changed cells. Then come the title if it
-//! changed, every mode, and the cursor.
+//! and a scroll followed by the changed cells. Then come the title, the
+//! clipboard, the modes and the cursor, each if it changed.
 //!
 //! A snapshot records what is visible, not how it was written. A space and
 //! an empty cell are the same, as are a cell erased with a background colour
@@ -77,6 +78,11 @@ const max_replies = 64 * 1024;
 /// The most bytes of a title kept in a snapshot.
 const max_title = 4096;
 
+/// The most bytes of text a program can copy to the clipboard. A longer copy
+/// is refused rather than cut short. Every snapshot after a copy holds the
+/// text, and every diff sends it until the client acks a state that has it.
+const max_clipboard = 16 * 1024;
+
 // ==========================================================================
 // The terminal
 // ==========================================================================
@@ -87,6 +93,11 @@ const Vt = struct {
     stream: Stream,
     /// The replies to queries not yet taken by `vt/replies`.
     replies: std.ArrayList(u8),
+    /// The text last copied to the clipboard.
+    clipboard: std.ArrayList(u8),
+    /// The number of copies accepted, so that copying the same text again is
+    /// a change.
+    clipboard_count: u64,
     /// Whether `terminal` and `stream` are initialised.
     live: bool,
 };
@@ -97,6 +108,7 @@ fn vtGc(self: *Vt, _: usize) void {
     self.stream.deinit();
     self.terminal.deinit(allocator);
     self.replies.deinit(allocator);
+    self.clipboard.deinit(allocator);
     self.live = false;
 }
 
@@ -123,6 +135,27 @@ fn writePty(handler: *Handler, data: []const u8) void {
     const t = vtOf(handler);
     if (t.replies.items.len + data.len > max_replies) return;
     t.replies.appendSlice(allocator, data) catch {};
+}
+
+/// Stores the text of a copy for the next snapshot. Implements the
+/// `clipboard_write` effect, which OSC 52, OSC 1337 and OSC 5522 share. It
+/// cannot raise.
+///
+/// Only text for the standard clipboard is accepted: the client has no
+/// primary or selection clipboard, and a program cannot clear the clipboard.
+/// OSC 5522 reports the reply to the program; the others discard it.
+fn clipboardWrite(handler: *Handler, write: ghostty.clipboard.Write) void {
+    const t = vtOf(handler);
+    if (write.location != .standard) return write.reply(.unsupported);
+    const data = for (write.contents) |c| {
+        if (ghostty.clipboard.isTextMime(c.mime)) break c.data;
+    } else return write.reply(.unsupported);
+    if (data.len == 0 or data.len > max_clipboard) return write.reply(.denied);
+    t.clipboard.ensureTotalCapacity(allocator, data.len) catch return write.reply(.io_error);
+    t.clipboard.clearRetainingCapacity();
+    t.clipboard.appendSliceAssumeCapacity(data);
+    t.clipboard_count += 1;
+    write.reply(.{ .success = .{} });
 }
 
 /// Answers the device attributes queries as a VT220 with colour. Implements
@@ -161,8 +194,12 @@ fn new(argv: []wattle.Value) wattle.Error!wattle.Value {
     var handler: Handler = .init(&t.terminal);
     handler.effects.write_pty = &writePty;
     handler.effects.device_attributes = &deviceAttributes;
+    // `clipboard_read` stays null, so a program cannot read the clipboard.
+    handler.effects.clipboard_write = &clipboardWrite;
     t.stream = .init(.{ .allocator = allocator, .handler = handler });
     t.replies = .empty;
+    t.clipboard = .empty;
+    t.clipboard_count = 0;
     t.live = true;
     return wattle.abstract(t);
 }
@@ -265,6 +302,9 @@ const Snapshot = struct {
     /// The codepoints of the cells' grapheme clusters after the first.
     extra: []u21,
     title: []const u8,
+    /// The text last copied to the clipboard, and the number of copies so far.
+    clipboard: []const u8,
+    clipboard_count: u64,
     cursor_x: u16,
     cursor_y: u16,
     cursor_shape: CursorShape,
@@ -435,10 +475,9 @@ fn cursorShape(t: *Terminal) CursorShape {
 fn snapshot(argv: []wattle.Value) wattle.Error!wattle.Value {
     try wattle.fixarity(argv, 1);
     const t = try getVt(argv);
-    const term = &t.terminal;
     const s = wattle.new(Snapshot, &snapshot_type, null);
     s.arena = .init(allocator);
-    fill(s, term) catch {
+    fill(s, t) catch {
         s.arena.deinit();
         s.arena = .init(allocator);
         s.* = emptySnapshot(s.arena);
@@ -457,6 +496,8 @@ fn emptySnapshot(arena: std.heap.ArenaAllocator) Snapshot {
         .links = &.{},
         .extra = &.{},
         .title = "",
+        .clipboard = "",
+        .clipboard_count = 0,
         .cursor_x = 0,
         .cursor_y = 0,
         .cursor_shape = .default,
@@ -469,7 +510,8 @@ fn emptySnapshot(arena: std.heap.ArenaAllocator) Snapshot {
     };
 }
 
-fn fill(s: *Snapshot, term: *Terminal) error{OutOfMemory}!void {
+fn fill(s: *Snapshot, t: *Vt) error{OutOfMemory}!void {
+    const term = &t.terminal;
     const arena = s.arena.allocator();
     var b: Builder = .{
         .arena = arena,
@@ -486,6 +528,8 @@ fn fill(s: *Snapshot, term: *Terminal) error{OutOfMemory}!void {
         .links = b.links.items,
         .extra = b.extra.items,
         .title = try arena.dupe(u8, title[0..@min(title.len, max_title)]),
+        .clipboard = try arena.dupe(u8, t.clipboard.items),
+        .clipboard_count = t.clipboard_count,
         .cursor_x = @min(cursor.x, term.cols - 1),
         .cursor_y = @min(cursor.y, term.rows - 1),
         .cursor_shape = cursorShape(term),
@@ -521,6 +565,8 @@ fn visit(s: *const Snapshot, ctx: anytype) void {
     ctx.int(@intFromEnum(s.mouse_event));
     ctx.int(@intFromEnum(s.mouse_format));
     ctx.bytes(s.title);
+    // The count changes with every copy, so it stands for the text too.
+    ctx.int(s.clipboard_count);
     for (s.cells) |c| {
         ctx.int(c.cp);
         ctx.int(@as(u2, @intFromBool(c.wide)) | @as(u2, @intFromBool(c.tail)) << 1);
@@ -878,13 +924,20 @@ fn cellsEql(a: *const Snapshot, b: *const Snapshot) bool {
     return true;
 }
 
-/// Writes the title, the modes and the cursor where they differ from `old`.
-/// `origin` and `wraparound` are those modes on the client after the body,
-/// and `painted` says whether the body moved the cursor.
+/// Writes the title, the clipboard, the modes and the cursor where they
+/// differ from `old`. `origin` and `wraparound` are those modes on the client
+/// after the body, and `painted` says whether the body moved the cursor.
 fn writeTail(w: *Writer, old: *const Snapshot, new_: *const Snapshot, painted: bool, origin: bool, wraparound: bool) Writer.Error!void {
     if (!std.mem.eql(u8, old.title, new_.title)) {
         try w.writeAll("\x1b]0;");
         try writeClean(w, new_.title);
+        try w.writeAll("\x07");
+    }
+    // The clipboard is always named: mosh-server 1.4.0 does not pass on a
+    // copy with an empty name, so other clients may not expect one.
+    if (old.clipboard_count != new_.clipboard_count and new_.clipboard.len > 0) {
+        try w.writeAll("\x1b]52;c;");
+        try std.base64.standard.Encoder.encodeWriter(w, new_.clipboard);
         try w.writeAll("\x07");
     }
 
@@ -1298,8 +1351,9 @@ fn defs(env: *wattle.Env) wattle.Error!void {
             \\for writing back to the program, and forgets them.
         ),
         wattle.reg("snapshot", &snapshot, "(vt/snapshot t)",
-            \\Returns an immutable snapshot of what the terminal shows. Two
-            \\snapshots that show the same thing are equal.
+            \\Returns an immutable snapshot of what the terminal shows and the
+            \\last text copied to the clipboard. Two snapshots that show the
+            \\same thing, with no copy between them, are equal.
         ),
         wattle.reg("diff", &diff, "(vt/diff old new)",
             \\Returns the bytes that turn a screen showing snapshot old into

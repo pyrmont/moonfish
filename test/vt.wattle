@@ -97,6 +97,48 @@
   ; The title is sent only when it changes.
   (is (nil? (string/find "\e]0;" (vt/diff s (snap "\e]2;my title\ax"))))))
 
+(deftest clipboard
+  (def hello "\e]52;c;aGVsbG8=\a")
+  ; A copy that changes nothing on screen is still sent, and only once.
+  (is (== hello (last-diff 20 5 "abc" hello)))
+  (is (nil? (string/find "\e]52" (last-diff 20 5 hello "x"))))
+  ; Copying the same text again sends it again.
+  (is (== hello (last-diff 20 5 hello hello)))
+  ; Only the last of several copies is sent.
+  (is (== hello (last-diff 20 5 "abc" (string "\e]52;c;Ynll\a" hello))))
+  ; The clipboard is named even if the program did not name it.
+  (is (== hello (last-diff 20 5 "abc" "\e]52;;aGVsbG8=\a")))
+  (check-diffs 20 5 "abc" hello "x"))
+
+(deftest clipboard-after-resize
+  (def t (term "\e]52;c;aGVsbG8=\a"))
+  (def a (vt/snapshot t))
+  (vt/resize t 30 10)
+  (is (nil? (string/find "\e]52" (vt/diff a (vt/snapshot t))))))
+
+(deftest clipboard-ignored
+  ; The primary and selection clipboards, a clear, a read and invalid base64.
+  (each c ["\e]52;p;aGVsbG8=\a" "\e]52;s;aGVsbG8=\a" "\e]52;c;\a" "\e]52;c;?\a" "\e]52;c;!!!!\a"]
+    (def t (term c))
+    (is (== "" (vt/diff (snap "") (vt/snapshot t))) c)
+    (is (== "" (vt/replies t)) c)))
+
+(deftest clipboard-limit
+  ; Each AAAA is three bytes, so 5461 of them and QQ== are 16 KB.
+  (def most (string "\e]52;c;" (string/repeat "AAAA" 5461) "QQ==\a"))
+  (def over (string "\e]52;c;" (string/repeat "AAAA" 5461) "QUE=\a"))
+  (is (== most (last-diff 20 5 "abc" most)))
+  (is (== "" (last-diff 20 5 "abc" over)))
+  ; A refused copy leaves the one before it.
+  (is (== "" (last-diff 20 5 most over))))
+
+(deftest clipboard-osc5522
+  (def t (term "\e]5522;type=write\e\\"))
+  (vt/feed t "\e]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGVsbG8=\e\\")
+  (vt/feed t "\e]5522;type=wdata\e\\")
+  (is (string/find "status=DONE" (vt/replies t)))
+  (is (== "\e]52;c;aGVsbG8=\a" (vt/diff (snap "") (vt/snapshot t)))))
+
 (deftest osc8-passes-through
   (def s (snap "\e]8;;https://example.com\e\\link\e]8;;\e\\ after"))
   (def d (vt/diff (snap "") s))

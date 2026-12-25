@@ -81,7 +81,7 @@ const max_title = 4096;
 /// The most bytes of text a program can copy to the clipboard. A longer copy
 /// is refused rather than cut short. Every snapshot after a copy holds the
 /// text, and every diff sends it until the client acks a state that has it.
-const max_clipboard = 16 * 1024;
+const max_clipboard = 64 * 1024;
 
 // ==========================================================================
 // The terminal

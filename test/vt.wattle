@@ -124,9 +124,9 @@
     (is (== "" (vt/replies t)) c)))
 
 (deftest clipboard-limit
-  ; Each AAAA is three bytes, so 5461 of them and QQ== are 16 KB.
-  (def most (string "\e]52;c;" (string/repeat "AAAA" 5461) "QQ==\a"))
-  (def over (string "\e]52;c;" (string/repeat "AAAA" 5461) "QUE=\a"))
+  ; Each AAAA is three bytes, so 21845 of them and QQ== are 64 KB.
+  (def most (string "\e]52;c;" (string/repeat "AAAA" 21845) "QQ==\a"))
+  (def over (string "\e]52;c;" (string/repeat "AAAA" 21845) "QUE=\a"))
   (is (== most (last-diff 20 5 "abc" most)))
   (is (== "" (last-diff 20 5 "abc" over)))
   ; A refused copy leaves the one before it.

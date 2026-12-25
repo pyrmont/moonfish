@@ -31,22 +31,24 @@
   """
   Returns the instructions in out, the [datagram addr] pairs a server
   transport sent, as a vector of Instruction maps, each with :addr, :seq
-  and :timestamp-reply added and its diff decoded into :events.
+  and :timestamp-reply added and its diff decoded into :events. asm is the
+  assembler for the fragments, needed when an instruction's datagrams are
+  split between calls. The default is a new one.
   """
-  [key out]
-  (def asm (fragment/assembler))
-  (def found ![])
-  (each [d addr] out
-    (def pkt (packet/open key d))
-    (assert (= :to-client (pkt :direction)) "server datagram has the wrong direction")
-    (when-let [whole (fragment/add! asm (fragment/parse (pkt :payload)))]
-      (def inst (messages/decode-instruction (zlib/decompress whole)))
-      (array/push! found (assoc inst
-                                :addr addr
-                                :seq (pkt :seq)
-                                :timestamp-reply (pkt :timestamp-reply)
-                                :events (messages/decode-host-message (get inst :diff ""))))))
-  (vec found))
+  ([key out] (instructions key out (fragment/assembler)))
+  ([key out asm]
+    (def found ![])
+    (each [d addr] out
+      (def pkt (packet/open key d))
+      (assert (= :to-client (pkt :direction)) "server datagram has the wrong direction")
+      (when-let [whole (fragment/add! asm (fragment/parse (pkt :payload)))]
+        (def inst (messages/decode-instruction (zlib/decompress whole)))
+        (array/push! found (assoc inst
+                                  :addr addr
+                                  :seq (pkt :seq)
+                                  :timestamp-reply (pkt :timestamp-reply)
+                                  :events (messages/decode-host-message (get inst :diff ""))))))
+    (vec found)))
 
 (defn summary
   "Returns inst with only its state numbers and events."

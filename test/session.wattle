@@ -11,6 +11,8 @@
 
 (import pty)
 (import vt)
+(import ../lib/base64)
+(import ../lib/fragment)
 (import ../lib/session)
 (import ../res/helpers/client)
 
@@ -31,7 +33,7 @@
 ; blank screen, since a diff applies to the state it is from.
 (defn- new-client [conn]
   !{:conn conn :vt (vt/new 80 24) :server-num 0 :states !{0 []} :seq 0 :num 0
-    :events ![]})
+    :events ![] :assembler (fragment/assembler)})
 
 ; Sends the client's newest state, after adding events to it if given. Each
 ; diff is from state 0, so it carries every event so far.
@@ -68,7 +70,7 @@
     (while (not (done? c))
       (def buf !"")
       (:read (c :conn) 65536 buf)
-      (each inst (client/instructions key [[(string buf) nil]])
+      (each inst (client/instructions key [[(string buf) nil]] (c :assembler))
         (apply! c inst))
       (send! c)))
   c)
@@ -121,6 +123,23 @@
                  (vt/diff (vt/snapshot (vt/new 40 10)) (vt/snapshot (c :vt)))))
   (until! c copied?)
   (is (copied? c)))
+
+(deftest large-copies-reach-the-client
+  ; Random bytes barely compress, so 64 KB of them needs many fragments.
+  (os/mkdir (string (os/cwd) "/tmp"))
+  (def path (string (os/cwd) "/tmp/copy-test-" (os/getpid)))
+  (def copy (string "\e]52;c;" (base64/encode (os/cryptorand 65536)) "==\a"))
+  (defer (when (os/stat path) (os/rm path))
+    (spit path copy)
+    (def s (start-session {} (string "stty -echo; echo ready; read line; cat " path "; sleep 5")))
+    (def c (new-client (s :conn)))
+    (send! c [{:type :resize :width 40 :height 10}])
+    (until! c (shows? "ready"))
+    (send! c [{:type :keystroke :bytes "\r"}])
+    (defn copied? [c]
+      (string/find copy (vt/diff (vt/snapshot (vt/new 40 10)) (vt/snapshot (c :vt)))))
+    (until! c copied?)
+    (is (copied? c))))
 
 (deftest client-shutdown
   (def s (start-session {} "sleep 10"))

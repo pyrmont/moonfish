@@ -11,7 +11,7 @@
 
 (import pty)
 (import vt)
-(import ../lib/base64)
+(import ../deps/gum/base64)
 (import ../lib/fragment)
 (import ../lib/session)
 (import ../res/helpers/client)
@@ -128,7 +128,7 @@
   ; Random bytes barely compress, so 64 KB of them needs many fragments.
   (os/mkdir (string (os/cwd) "/tmp"))
   (def path (string (os/cwd) "/tmp/copy-test-" (os/getpid)))
-  (def copy (string "\e]52;c;" (base64/encode (os/cryptorand 65536)) "==\a"))
+  (def copy (string "\e]52;c;" (base64/encode (os/cryptorand 65536)) "\a"))
   (defer (when (os/stat path) (os/rm path))
     (spit path copy)
     (def s (start-session {} (string "stty -echo; echo ready; read line; cat " path "; sleep 5")))

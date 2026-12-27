@@ -3,7 +3,7 @@
 (import zlib)
 (import vt)
 (import ../deps/gum/args)
-(import ./base64)
+(import ../deps/gum/base64)
 (import ./record)
 (import ./session)
 (import ./version)
@@ -137,7 +137,8 @@
   (def env (shell-env (get opts "locale" [])))
   (def [file argv] (command-of (params :command)))
   (def key (os/cryptorand 16))
-  (print "MOSH CONNECT " port " " (base64/encode key))
+  ; Mosh prints the key without padding, as 22 characters.
+  (print "MOSH CONNECT " port " " (base64/encode key :n))
   (flush)
   (pty/detach)
   ; A session runs without a record, or without the notice, if the files

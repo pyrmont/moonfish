@@ -1,7 +1,19 @@
 (import ../deps/gum/test :prefix "")
 
-; These tests run the executable that `wattle build exe` writes, so build it
-; first and run from the project root.
+; These tests run the executable that `wattle build exe` writes, and load the
+; native modules from the shared libraries that `wattle build lib` writes, so
+; build both first and run from the project root.
+(module/add-native "pty" (require "../zig-out/lib/libpty"))
+(module/add-native "ocb" (require "../zig-out/lib/libocb"))
+(module/add-native "zlib" (require "../zig-out/lib/libzlib"))
+(module/add-native "vt" (require "../zig-out/lib/libvt"))
+
+(import pty)
+(import vt)
+(import ../deps/gum/base64)
+(import ../lib/fragment)
+(import ../res/helpers/client)
+
 (def- exe "zig-out/bin/moonfish")
 
 (unless (= :file (os/stat exe :mode))
@@ -9,14 +21,43 @@
 
 ; Each run reads standard input from /dev/null, so a run cannot wait for input
 ; when the tests run in a terminal.
-(defn- run [& args]
+(defn- run-with [vars & args]
   (with [null (file/open "/dev/null" :r)]
-    (def env {"PATH" (os/getenv "PATH")
-              :in null :out :pipe :err :pipe})
+    (def env (merge {"PATH" (os/getenv "PATH")
+                     :in null :out :pipe :err :pipe}
+                    vars))
     (def proc (os/spawn [exe |args] :pe env))
     (def out (:read (proc :out) :all))
     (def err (:read (proc :err) :all))
     [(os/proc-wait proc) out err]))
+
+(defn- run [& args] (run-with {} |args))
+
+; Returns the process ID of the server from what `moonfish new` writes to
+; standard error.
+(defn- server-pid [err]
+  (string/trimr (last (string/split "pid = " err)) "]\n"))
+
+; Connects to a server as a client and returns the lines of its screen once
+; one of them contains s, giving up after five seconds.
+(defn- screen-with [s port key]
+  (with [conn (net/connect "127.0.0.1" port :datagram)]
+    (def asm (fragment/assembler))
+    (var lines [])
+    (:write conn (client/datagram key 0 {:old-num 0 :new-num 1 :ack-num 0 :throwaway-num 0
+                                         :diff [{:type :resize :width 80 :height 24}]}))
+    (ev/with-deadline 5
+      (while (not (find #(string/find s $) lines))
+        (def buf !"")
+        (:read conn 65536 buf)
+        ; A diff from state 0 is from a blank screen.
+        (each inst (client/instructions key [[(string buf) nil]] asm)
+          (when (= 0 (inst :old-num))
+            (def t (vt/new 80 24))
+            (each e (inst :events)
+              (when (= :hostbytes (e :type)) (vt/feed t (e :bytes))))
+            (set lines (vt/text (vt/snapshot t)))))))
+    lines))
 
 (deftest cli-version
   (def [exit-code out err] (run "--version"))
@@ -39,12 +80,35 @@
   (def [port key] (string/split " " (string/trim (string/slice out 14))))
   (is (<= 61400 (scan-number port) 61499))
   (is (== 22 (length key)))
-  (def pid (last (string/split "pid = " err)))
-  (os/execute ["kill" (string/trimr pid "]\n")] :p))
+  (os/execute ["kill" (server-pid err)] :p))
 
 (deftest cli-new-bad-port
   (def [exit-code out err] (run "new" "-p" "70000"))
   (is (== 1 exit-code))
   (is (string/find "invalid port or range: 70000" err)))
+
+(deftest cli-new-lists-detached-sessions
+  ; This process stands in for the server of a detached session.
+  (os/mkdir (string (os/cwd) "/tmp"))
+  (def state (string (os/cwd) "/tmp/executable-test-" (os/getpid)))
+  (def dir (string state "/moonfish"))
+  (os/mkdir state)
+  (os/mkdir dir)
+  (def path (string dir "/" (os/getpid)))
+  (def lock (pty/lock path))
+  (spit path "detached")
+  (var pid nil)
+  (defer (do
+           (when pid (os/execute ["kill" pid] :p))
+           (pty/unlock lock)
+           (each name (os/dir dir) (os/rm (string dir "/" name)))
+           (os/rm dir)
+           (os/rm state))
+    (def [exit-code out err] (run-with {"XDG_STATE_HOME" state} "new" "-i" "127.0.0.1" "-p" "61400:61499"))
+    (is (== 0 exit-code))
+    (set pid (server-pid err))
+    (def [port key] (string/split " " (string/trim (string/slice out 14))))
+    (def notice (string "Moonfish: You have a detached session on this server (moonfish [" (os/getpid) "])."))
+    (is (find #(string/find notice $) (screen-with "detached session" port (base64/decode key :n))))))
 
 (run-tests!)

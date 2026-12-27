@@ -20,6 +20,13 @@ Install `moonfish` on the server and point the client at it:
 $ mosh --server=moonfish example.com
 ```
 
+If you have detached sessions on the server, a new login shell starts with a
+notice that lists their process IDs. A session is detached once its client has
+not been heard from for 30 seconds. The notice covers only Moonfish sessions,
+which are recorded in `~/.local/state/moonfish` (or `moonfish` in
+`$XDG_STATE_HOME`). A detached session cannot be resumed from a new client,
+but it can be ended with `kill`.
+
 ## Building
 
 Building requires [Wattle][] and Zig 0.17.1:

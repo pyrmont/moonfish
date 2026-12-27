@@ -1,0 +1,94 @@
+; The records of a user's running sessions, from which a new session's
+; notice of detached ones is made.
+;
+; Each server writes a file named after its process ID, holding `attached`
+; or `detached`, to a directory in the user's home. It holds a lock on the
+; file until it exits. The lock is released however the server ends, so a
+; file that is not locked was left by a server that was killed, and the next
+; server to look removes it.
+;
+; mosh-server uses utmp for this. Writing utmp takes a privileged helper, and
+; musl, which the static Linux builds link, does not implement it.
+
+(import pty)
+
+(defn directory
+  """
+  Returns the directory the records are in, or nil if the environment names
+  neither a state directory nor a home.
+  """
+  []
+  (def state (os/getenv "XDG_STATE_HOME" ""))
+  (def home (os/getenv "HOME" ""))
+  (cond
+    (string/has-prefix? "/" state) (string state "/moonfish")
+    (string/has-prefix? "/" home) (string home "/.local/state/moonfish")
+    nil))
+
+(defn- make-directory!
+  "Creates dir, an absolute path, and the directories above it."
+  [dir]
+  (var path "")
+  (each name (string/split "/" dir)
+    (unless (empty? name)
+      (set path (string path "/" name))
+      (unless (os/stat path) (os/mkdir path)))))
+
+(defn write!
+  "Records in the session's file whether its client is attached."
+  [record attached?]
+  (spit (record :path) (if attached? "attached" "detached")))
+
+(defn create!
+  """
+  Creates the record of this process's session in dir, as attached, and
+  returns it. Raises an error if it cannot be created or locked.
+  """
+  [dir]
+  (make-directory! dir)
+  (def path (string dir "/" (os/getpid)))
+  (def lock (pty/lock path))
+  (assertf lock "%s is locked" path)
+  (def record {:path path :lock lock})
+  (write! record true)
+  record)
+
+(defn remove!
+  "Deletes the session's file and releases its lock."
+  [record]
+  (when (os/stat (record :path)) (os/rm (record :path)))
+  (pty/unlock (record :lock)))
+
+(defn detached
+  """
+  Returns the process IDs of the detached sessions recorded in dir, in
+  ascending order. Removes the files of servers that are no longer running.
+  """
+  [dir]
+  (def pids ![])
+  (each name (if (os/stat dir) (os/dir dir) [])
+    (def pid (scan-number name))
+    (when (and pid (int? pid) (= name (string pid)))
+      (def path (string dir "/" name))
+      ; A file that cannot be read or removed is skipped.
+      (try
+        (if-let [lock (pty/lock path)]
+          (defer (pty/unlock lock) (os/rm path))
+          (when (= "detached" (string (slurp path))) (array/push! pids pid)))
+        ([_] nil))))
+  (vec (sort! pids)))
+
+(defn notice
+  """
+  Returns the text that tells the user of the detached sessions pids, as
+  terminal output, or an empty string if there are none.
+  """
+  [pids]
+  (case (length pids)
+    0 ""
+    1 (string "Moonfish: You have a detached session on this server (moonfish ["
+              (first pids) "]).\r\n\r\n")
+    (string "Moonfish: You have " (length pids)
+            " detached sessions on this server, with PIDs:\r\n"
+            (string/join (map #(string "        - moonfish [" $ "]\r\n") pids))
+            "\r\n")))

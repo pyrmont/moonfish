@@ -1,5 +1,5 @@
-//! The pseudo-terminal the user's shell runs on, and the detaching of the
-//! server.
+//! The pseudo-terminal the user's shell runs on, the detaching of the
+//! server, and the locks on the files that record running sessions.
 //!
 //! `pty/spawn` opens a pseudo-terminal and starts a program on it as the
 //! leader of a new session, with the terminal as its controlling terminal.
@@ -67,12 +67,14 @@ extern "c" fn signal(sig: c_int, handler: ?*const anyopaque) ?*const anyopaque;
 extern "c" fn sigprocmask(how: c_int, set: ?*const anyopaque, old: ?*anyopaque) c_int;
 extern "c" fn _exit(status: c_int) noreturn;
 extern "c" fn getuid() c_uint;
+extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 extern "c" fn _NSGetExecutablePath(buf: [*]u8, size: *u32) c_int;
 extern "c" fn realpath(path: [*:0]const u8, resolved: [*]u8) ?[*:0]const u8;
 
 /// The constants that differ between Linux and macOS.
 const sys = switch (builtin.os.tag) {
     .linux => struct {
+        const O_CREAT = 0o100;
         const O_NOCTTY = 0o400;
         const O_NONBLOCK = 0o4000;
         const TIOCSWINSZ = 0x5414;
@@ -81,6 +83,7 @@ const sys = switch (builtin.os.tag) {
         const EAGAIN = 11;
     },
     .macos => struct {
+        const O_CREAT = 0x200;
         const O_NOCTTY = 0x20000;
         const O_NONBLOCK = 0x4;
         const TIOCSWINSZ = 0x80087467;
@@ -101,6 +104,8 @@ const WNOHANG = 1;
 const X_OK = 1;
 const EINTR = 4;
 const SIGHUP = 1;
+const LOCK_EX = 2;
+const LOCK_NB = 4;
 
 fn errno() c_int {
     return std.c._errno().*;
@@ -551,6 +556,62 @@ fn userShell(argv: []wattle.Value) wattle.Error!wattle.Value {
 }
 
 // ==========================================================================
+// File locks
+// ==========================================================================
+
+/// An exclusive lock on a file, held while the descriptor is open.
+const Lock = struct {
+    /// The locked file, or -1 once unlocked.
+    fd: c_int,
+};
+
+/// Releases the lock. Implements the `gc` callback. This function cannot
+/// raise.
+fn lockGc(self: *Lock, _: usize) void {
+    if (self.fd >= 0) _ = close(self.fd);
+    self.fd = -1;
+}
+
+const lock_type = wattle.define(Lock, .{
+    .name = "pty/lock",
+    .gc = lockGc,
+});
+
+/// Locks a file, creating it if it does not exist, and returns the lock, or
+/// nil if another descriptor has it locked. Implements `(pty/lock path)`.
+///
+/// The lock is released when it is unlocked or collected, or when the
+/// process ends for any reason. Programs that `pty/spawn` starts do not
+/// inherit it.
+///
+/// This function raises if the file cannot be opened or locked.
+fn lockFile(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    const bytes = try wattle.getBytes(argv, 0);
+    const path = allocator.dupeSentinel(u8, bytes, 0) catch return wattle.panic("out of memory");
+    defer allocator.free(path);
+    const fd = open(path.ptr, O_RDWR | sys.O_CREAT, @as(c_int, 0o600));
+    if (fd < 0) return fail("cannot open the file to lock");
+    _ = fcntl(fd, F_SETFD, @as(c_int, FD_CLOEXEC));
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        defer _ = close(fd);
+        if (errno() == sys.EAGAIN) return wattle.nil();
+        return fail("cannot lock the file");
+    }
+    const l = wattle.new(Lock, &lock_type, null);
+    l.* = .{ .fd = fd };
+    return wattle.abstract(l);
+}
+
+/// Releases a lock, or does nothing if it is already released. Implements
+/// `(pty/unlock lock)`. It cannot raise but for its arguments.
+fn unlockFile(argv: []wattle.Value) wattle.Error!wattle.Value {
+    try wattle.fixarity(argv, 1);
+    lockGc(try wattle.getAbstract(Lock, argv, 0, &lock_type), 0);
+    return wattle.nil();
+}
+
+// ==========================================================================
 // The module entry point
 // ==========================================================================
 
@@ -595,6 +656,14 @@ fn defs(env: *wattle.Env) wattle.Error!void {
         ),
         wattle.reg("user-shell", &userShell, "(pty/user-shell)",
             \\Returns the login shell of the user running the server, or nil.
+        ),
+        wattle.reg("lock", &lockFile, "(pty/lock path)",
+            \\Locks the file at path, creating it if it does not exist, and
+            \\returns the lock, or nil if it is locked already. The lock is
+            \\released when the process ends.
+        ),
+        wattle.reg("unlock", &unlockFile, "(pty/unlock lock)",
+            \\Releases a lock from pty/lock.
         ),
     });
 }

@@ -20,6 +20,13 @@
   "How long the server waits for the first client datagram, in ms."
   60000)
 
+(def detached-after
+  """
+  How long the client may go unheard before the session counts as detached,
+  in ms. A connected client sends something every few seconds.
+  """
+  30000)
+
 (def echo-delay
   """
   How long a client state's input has to reach the shell before the server
@@ -96,7 +103,11 @@
   - :key, the 16-byte session key.
   - :pty, the shell's pseudo-terminal from `pty/spawn`.
   - :vt, the emulator, of the pseudo-terminal's size.
+  - :notice, terminal output to show before the shell's.
   - :connect-timeout, overriding `connect-timeout`.
+  - :detached-after, overriding `detached-after`.
+  - :on-attached, a function called with false when the session becomes
+    detached and with true when its client is heard from again.
   """
   [opts]
   (def sock (opts :socket))
@@ -104,6 +115,8 @@
   (def term (opts :vt))
   (def start (now-ms))
   (def wait-for-client (get opts :connect-timeout connect-timeout))
+  (def detach-after (get opts :detached-after detached-after))
+  (def on-attached (get opts :on-attached (fn [_] nil)))
   (def events (ev/chan 64))
 
   (var screen {:snapshot (vt/snapshot term) :echo-ack 0})
@@ -132,7 +145,12 @@
 
   (def pending !"")
   (var shell-done? false)
-  (var dirty? false)
+  ; The notice is fed after the transport has its initial state, which the
+  ; client takes to be a blank screen, so that it is sent as a change.
+  (def notice (get opts :notice ""))
+  (vt/feed term notice)
+  (var dirty? (not (empty? notice)))
+  (var attached? true)
   (var status nil)
   ; The client states whose input has reached the shell, as [num at] pairs,
   ; oldest first, not yet acknowledged as echoed.
@@ -188,6 +206,11 @@
         (write-pending!)
         (set dirty? true))))
 
+  ; Returns when the session becomes detached if its client stays silent.
+  (defn detach-at []
+    (def heard (transport/last-heard t))
+    (if heard (+ heard detach-after) math/inf))
+
   (defn finished? [now]
     (cond
       (and shell-done?
@@ -205,7 +228,8 @@
       (def wake (min (transport/next-wakeup t now)
                      (if (empty? echoes) math/inf (+ ((first echoes) 1) echo-delay))
                      (if (empty? pending) math/inf (+ now pending-write-retry))
-                     (if (transport/last-heard t) math/inf (+ start wait-for-client))))
+                     (if (transport/last-heard t) math/inf (+ start wait-for-client))
+                     (if attached? (detach-at) math/inf)))
       (var event (take-within events (- wake now)))
       (set now (now-ms))
       ; Take everything already waiting, so a burst of output makes one
@@ -214,6 +238,10 @@
         (handle! event now)
         (set event (when (pos? (ev/count events)) (ev/take events))))
       (write-pending!)
+      (def heard? (< now (detach-at)))
+      (unless (= heard? attached?)
+        (set attached? heard?)
+        (on-attached attached?))
       (def ack (echo-ack now))
       (when (or dirty? (not= ack (screen :echo-ack)))
         (set screen {:snapshot (if dirty? (vt/snapshot term) (screen :snapshot))

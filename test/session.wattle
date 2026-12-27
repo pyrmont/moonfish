@@ -159,4 +159,21 @@
   (def s (start-session {:connect-timeout 200} "sleep 10"))
   (is (nil? (ev/with-deadline 5 (ev/take (s :result))))))
 
+(deftest notice-reaches-the-client
+  (def s (start-session {:notice "a notice\r\n"} "echo output; sleep 10"))
+  (def c (new-client (s :conn)))
+  (send! c [{:type :resize :width 40 :height 10}])
+  (until! c (shows? "output"))
+  (is (== ["a notice" "output"] (vec (map string/trimr (take 2 (screen c)))))))
+
+(deftest detaching-is-reported
+  (def reports (ev/chan 8))
+  (def s (start-session {:detached-after 300 :on-attached #(ev/give reports $)} "sleep 10"))
+  (def c (new-client (s :conn)))
+  (send! c [{:type :resize :width 40 :height 10}])
+  ; The client goes silent, then returns.
+  (is (== false (ev/with-deadline 5 (ev/take reports))))
+  (send! c)
+  (is (== true (ev/with-deadline 5 (ev/take reports)))))
+
 (run-tests!)

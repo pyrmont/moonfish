@@ -4,6 +4,7 @@
 (import vt)
 (import ../deps/gum/args)
 (import ./base64)
+(import ./record)
 (import ./session)
 (import ./version)
 
@@ -127,7 +128,8 @@
 (defn- serve
   """
   Binds the socket, prints the MOSH CONNECT line, detaches and runs the
-  session. Returns the exit status.
+  session. A login shell's screen starts with a notice of the user's
+  detached sessions, if there are any. Returns the exit status.
   """
   [opts params]
   (def [low high] (if (opts "port") (parse-ports (opts "port")) default-ports))
@@ -138,8 +140,20 @@
   (print "MOSH CONNECT " port " " (base64/encode key))
   (flush)
   (pty/detach)
-  (def p (pty/spawn file argv env 80 24))
-  (session/run {:socket sock :key key :pty p :vt (vt/new 80 24)})
+  ; A session runs without a record, or without the notice, if the files
+  ; cannot be used.
+  (def dir (record/directory))
+  (def notice
+    (if (and dir (empty? (get params :command [])))
+      (try (record/notice (record/detached dir)) ([_] ""))
+      ""))
+  (def [ok? rec] (if dir (protect (record/create! dir)) [false nil]))
+  (defer (when ok? (protect (record/remove! rec)))
+    (def p (pty/spawn file argv env 80 24))
+    (session/run {:socket sock :key key :pty p :vt (vt/new 80 24)
+                  :notice notice
+                  :on-attached (fn [attached?]
+                                 (when ok? (protect (record/write! rec attached?))))}))
   0)
 
 (defn- start

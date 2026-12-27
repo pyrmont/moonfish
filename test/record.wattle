@@ -1,0 +1,82 @@
+(import ../deps/gum/test :prefix "")
+
+; These tests load the native module from the shared library that
+; `wattle build lib` writes, so build it first and run from the project root.
+(module/add-native "pty" (require "../zig-out/lib/libpty"))
+
+(import pty)
+(import ../lib/record)
+
+(def- base (string (os/cwd) "/tmp/record-test-" (os/getpid)))
+
+; Calls f with a directory that does not exist yet, and removes it after.
+(defn- with-dir [f]
+  (os/mkdir (string (os/cwd) "/tmp"))
+  (def dir (string base "/moonfish"))
+  (defer (do
+           (when (os/stat dir)
+             (each name (os/dir dir) (os/rm (string dir "/" name)))
+             (os/rm dir))
+           (when (os/stat base) (os/rm base)))
+    (f dir)))
+
+(deftest directory
+  (def state (os/getenv "XDG_STATE_HOME"))
+  (def home (os/getenv "HOME"))
+  (defer (do (os/setenv "XDG_STATE_HOME" state) (os/setenv "HOME" home))
+    (os/setenv "HOME" "/home/a")
+    (os/setenv "XDG_STATE_HOME" "/state")
+    (is (== "/state/moonfish" (record/directory)))
+    (os/setenv "XDG_STATE_HOME" nil)
+    (is (== "/home/a/.local/state/moonfish" (record/directory)))
+    (os/setenv "HOME" nil)
+    (is (nil? (record/directory)))))
+
+(deftest locks
+  (with-dir
+    (fn [dir]
+      (os/mkdir base)
+      (os/mkdir dir)
+      (def path (string dir "/lock"))
+      (def lock (pty/lock path))
+      (is lock)
+      (is (nil? (pty/lock path)))
+      (pty/unlock lock)
+      (pty/unlock lock)
+      (def again (pty/lock path))
+      (is again)
+      (pty/unlock again)
+      (is (thrown? (pty/lock (string dir "/none/lock")))))))
+
+(deftest only-detached-sessions-are-listed
+  (with-dir
+    (fn [dir]
+      (is (== [] (record/detached dir)))
+      (def rec (record/create! dir))
+      (is (== [] (record/detached dir)))
+      (record/write! rec false)
+      (is (== [(os/getpid)] (record/detached dir)))
+      (record/write! rec true)
+      (is (== [] (record/detached dir)))
+      (record/remove! rec)
+      (is (empty? (os/dir dir))))))
+
+(deftest files-of-dead-servers-are-removed
+  (with-dir
+    (fn [dir]
+      (os/mkdir base)
+      (os/mkdir dir)
+      (spit (string dir "/123") "detached")
+      (spit (string dir "/notes") "detached")
+      (is (== [] (record/detached dir)))
+      (is (== ["notes"] (vec (os/dir dir)))))))
+
+(deftest notice
+  (is (== "" (record/notice [])))
+  (is (== "Moonfish: You have a detached session on this server (moonfish [12]).\r\n\r\n"
+          (record/notice [12])))
+  (is (== (string "Moonfish: You have 2 detached sessions on this server, with PIDs:\r\n"
+                  "        - moonfish [12]\r\n        - moonfish [34]\r\n\r\n")
+          (record/notice [12 34]))))
+
+(run-tests!)

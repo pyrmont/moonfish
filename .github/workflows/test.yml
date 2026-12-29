@@ -10,10 +10,13 @@ permissions:
   contents: read
 
 jobs:
+  # The macOS job runs on Namespace, and the label names a runner profile in the
+  # Namespace dashboard. GitHub cancels a job that is not assigned one of its own
+  # macOS runners within 15 minutes, and those runners are often short.
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, namespace-profile-tahoe-m4pro]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out Moonfish

@@ -132,7 +132,8 @@
   (def out (string (os/cwd) "/tmp/detach-test-" (os/getpid)))
   (os/mkdir (string (os/cwd) "/tmp"))
   (when (os/stat out) (os/rm out))
-  (def code (os/execute ["wattle" "res/helpers/detach.wattle" out] :p))
+  ; The running Wattle is used, as there may be none on the PATH.
+  (def code (os/execute [(pty/executable) "res/helpers/detach.wattle" out]))
   (is (== 0 code))
   (def [pid tty] (string/split " " (slurp out)))
   (is (not= (string (os/getpid)) pid))

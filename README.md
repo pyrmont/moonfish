@@ -1,11 +1,16 @@
 # Moonfish
 
-Moonfish is a [Mosh][] server that passes OSC 8 hyperlinks through to the
-client. It provides `moonfish`, a replacement for Mosh's `mosh-server`,
-written in the [Wattle][] programming language with native modules in
-Zig. It works with stock `mosh-client` and with other Mosh clients.
+Moonfish is a [Mosh][] server built on Ghostty's terminal emulator,
+[libghostty-vt][]. It provides `moonfish`, a replacement for `mosh-server`
+with support for modern terminal features, including hyperlinks, clipboard
+copying and styled underlines. It works with stock `mosh-client`, though
+some features need a client that supports them.
+
+Moonfish is written in the [Wattle][] programming language with native
+modules in Zig.
 
 [Mosh]: https://mosh.org
+[libghostty-vt]: https://github.com/ghostty-org/ghostty
 [Wattle]: https://github.com/pyrmont/wattle
 
 Moonfish is in development. It runs sessions with stock `mosh-client`;

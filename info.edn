@@ -1,7 +1,7 @@
 {:name "moonfish"
  :group "net.inqk"
  :version "DEVEL"
- :description "A Mosh server that passes OSC 8 hyperlinks through"
+ :description "A Mosh server built on libghostty-vt"
  :author "Michael Camilleri"
  :license "MIT"
  :url "https://github.com/pyrmont/moonfish"

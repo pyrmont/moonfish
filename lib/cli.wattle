@@ -56,7 +56,7 @@
   {:rules ["--version" {:help "Print the version and exit."
                         :kind :flag}]
    :subs ["new" new-config]
-   :info {:about "A Mosh server that passes OSC 8 hyperlinks through."}})
+   :info {:about "A Mosh server built on libghostty-vt."}})
 
 (def- default-ports [60001 60999])
 

@@ -32,6 +32,10 @@ which are recorded in `~/.local/state/moonfish` (or `moonfish` in
 `$XDG_STATE_HOME`). A detached session cannot be resumed from a new client,
 but it can be ended with `kill`.
 
+See [`moonfish(1)`][moonfish-man] for the full reference (`man moonfish`).
+
+[moonfish-man]: man/man1/moonfish.1.predoc
+
 ## Building
 
 Building requires [Wattle][] and Zig 0.17.1:
@@ -45,6 +49,24 @@ host, pass a target, which links the executable statically:
 
 ```console
 $ wattle build exe -t x86_64-linux-musl
+```
+
+## Installing
+
+Move the `moonfish` binary somewhere on your path and the man page to the
+appropriate location. For example:
+
+```console
+# use sudo or doas depending on the permissions of the target directories
+$ sudo cp zig-out/bin/moonfish /usr/local/bin/
+$ sudo cp man/man1/moonfish.1 /usr/local/share/man/man1/
+```
+
+If you have Wattle installed, you can instead build and install `moonfish` and
+its man page under your `WATTLE_PREFIX` in one step:
+
+```console
+$ wattle apps install https://github.com/pyrmont/moonfish
 ```
 
 ## Testing

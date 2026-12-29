@@ -1,10 +1,11 @@
-; Set the version of Moonfish in info.edn and any Predoc man page sources,
-; regenerate those man pages with predoc and update CHANGELOG.md. Run from
+; Set the version of Moonfish in info.edn and the Predoc man page sources,
+; regenerate the man pages with predoc and update CHANGELOG.md. Run from
 ; anywhere with `wattle res/tools/version.wattle <version>`, using DEVEL
 ; between releases.
 
 (def- paths
-  ["info.edn"])
+  ["info.edn"
+   "man/man1"])
 
 (defn- dirname [path]
   (def i (last (string/find-all "/" path)))

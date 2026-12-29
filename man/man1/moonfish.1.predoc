@@ -1,0 +1,167 @@
+---
+Title: MOONFISH(1)
+Authors: Michael Camilleri <mike@inqk.net>
+Date: 2026-12-30
+Project: Moonfish
+Version: DEVEL
+---
+
+NAME
+====
+
+**moonfish** - a Mosh server built on libghostty-vt
+
+SYNOPSIS
+========
+
+**moonfish** **new** [**-s** | **--ssh**] [**-i** _address_ | **--ip** _address_]
+       [**-p** _port_ | **--port** _port_] [**-l** _name=value_ | **--locale** _name=value_]
+       [**-c** _n_ | **--colors** _n_] [**-v** | **--verbose**] [**--** _command_ ...]
+
+**moonfish** [**--version**]
+
+**moonfish** [**-h** | **--help**]
+
+DESCRIPTION
+===========
+
+**moonfish** is a replacement for `mosh-server(1)`. It runs a shell or another
+command on the server and keeps a Mosh client's screen in step with it over
+UDP. It is not usually run by hand: `mosh(1)` starts it over SSH when given
+its name with the ``--server`` option.
+
+**new** starts a server and prints a line with the UDP port and the key that a
+client connects with. The server then detaches from the terminal and runs the
+session, while the command that started it exits.
+
+The command's output goes to a terminal emulator in the server, and the client
+is sent the changes to the emulator's screen. These include hyperlinks, styled
+underlines, the window title and text copied to the clipboard. Some of these
+are shown only by clients that support them.
+
+The session ends when the command exits, when the client shuts it down, or if
+no client connects within 60 seconds.
+
+OPTIONS
+=======
+
+- **-s** | **--ssh**:
+  Bind to the address the SSH connection arrived on, which is taken from
+  ``SSH_CONNECTION``. This is ignored if **--ip** is given.
+
+- **-i** _address_ | **--ip** _address_:
+  Bind to _address_. By default, **moonfish** binds to every IPv4 address
+  (``0.0.0.0``).
+
+- **-p** _port_ | **--port** _port_:
+  Bind to _port_, or to the first free port in a range given as
+  ``low:high``. This defaults to ``60001:60999``.
+
+- **-l** _name=value_ | **--locale** _name=value_:
+  Set an environment variable for the command. This can be given more than
+  once.
+
+- **-c** _n_ | **--colors** _n_:
+  Accepted for compatibility with `mosh-server(1)` and ignored.
+
+- **-v** | **--verbose**:
+  Accepted for compatibility with `mosh-server(1)` and ignored.
+
+- **--** _command_ ...:
+  Run _command_ with its arguments. By default, **moonfish** runs the user's
+  login shell as a login shell.
+
+- **--version**:
+  Print the version and exit.
+
+- **-h** | **--help**:
+  Print a help message and exit. After **new**, print the help message for
+  that subcommand.
+
+OUTPUT
+======
+
+**new** prints a line to standard output in the form `mosh(1)` expects:
+
+````
+MOSH CONNECT <port> <key>
+````
+
+The key is 16 random bytes in Base64 without padding, made for each session.
+Anyone who has it can connect to the session. The version and the process ID
+of the server are printed to standard error.
+
+DETACHED SESSIONS
+=================
+
+A session is detached once its client has not been heard from for 30 seconds.
+The command keeps running, and the session is attached again if the same
+client returns. A detached session cannot be resumed from a new client, but it
+can be ended by passing its process ID to `kill(1)`.
+
+When **moonfish** starts a login shell, the screen begins with a notice that
+lists the process IDs of the user's detached sessions, if there are any. The
+notice covers only sessions run by **moonfish**.
+
+CLIPBOARD
+=========
+
+Text that a program copies to the clipboard with OSC 52, OSC 1337 or OSC 5522
+is sent to the client as OSC 52. A copy of more than 64 KiB is refused.
+Programs cannot read or clear the client's clipboard.
+
+ENVIRONMENT
+===========
+
+- ``SSH_CONNECTION``:
+  The addresses of the SSH connection, used by **--ssh**.
+
+- ``SHELL``:
+  The shell to run if the password database does not name one. If this is not
+  set either, **moonfish** runs ``/bin/sh``.
+
+- ``XDG_STATE_HOME``:
+  The directory that holds the ``moonfish`` directory of session records.
+  This defaults to ``~/.local/state``.
+
+The command is run with ``TERM`` set to ``xterm-256color``.
+
+FILES
+=====
+
+- ``~/.local/state/moonfish``:
+  A file for each running session, named after the process ID of its server,
+  that says whether the session is attached or detached.
+
+EXIT STATUS
+===========
+
+**moonfish** exits with 0 once the server has started, or after printing the
+version or a requested help message. It exits with 1 if its options are
+invalid or the server cannot start. The exit status of the session's command
+is not reported.
+
+EXAMPLES
+========
+
+Connect to a host that has **moonfish** installed:
+
+````
+$ mosh --server=moonfish example.com
+````
+
+Start a server on a particular port that runs `tmux(1)`:
+
+````
+$ moonfish new -p 60010 -- tmux attach
+````
+
+SEE ALSO
+========
+
+`mosh(1)`, `mosh-client(1)`, `mosh-server(1)`
+
+BUGS
+====
+
+Report issues at <https://github.com/pyrmont/moonfish/issues>.

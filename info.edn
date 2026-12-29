@@ -10,6 +10,7 @@
          :hash "ghostty-1.4.1-dev-5UdBC6pyWwE3CxH7xzVwS5nlqRIJPdlJDMjbbByB7orq"
          :args {:simd false :app-runtime :none}}]
  :exes [{:type :native :name "moonfish" :entry "lib/cli.wattle"}]
+ :docs [{:type :man :files ["man/man1/moonfish.1"] :for ["moonfish"]}]
  :libs [{:type :native :name "pty" :root "src/pty.zig" :for ["moonfish"]}
         {:type :native :name "ocb" :root "src/ocb.zig" :for ["moonfish"]}
         {:type :native :name "zlib" :root "src/zlib.zig" :for ["moonfish"]}

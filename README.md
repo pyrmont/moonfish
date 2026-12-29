@@ -1,5 +1,13 @@
 # Moonfish
 
+[![Latest Release][release-badge]][release-latest]
+[![Test Status][test-badge]][test-status]
+
+[release-badge]: https://img.shields.io/github/v/release/pyrmont/moonfish
+[release-latest]: https://github.com/pyrmont/moonfish/releases/latest
+[test-badge]: https://github.com/pyrmont/moonfish/actions/workflows/test.yml/badge.svg
+[test-status]: https://github.com/pyrmont/moonfish/actions/workflows/test.yml
+
 Moonfish is a [Mosh][] server built on Ghostty's terminal emulator,
 [libghostty-vt][]. It provides `moonfish`, a replacement for `mosh-server`
 with support for modern terminal features, including hyperlinks, clipboard

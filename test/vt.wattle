@@ -237,6 +237,15 @@
 (deftest wide-characters
   (check-diffs 20 5 "日本語" "\e[1;2Hx" "\e[1;4Hyz" "\e[1;1H語語" "\e[1;19H日" "\e[1;20Hq"))
 
+(deftest combining-marks-in-the-last-column
+  ; An e and a combining acute accent, which take one cell.
+  (def e "e\u0301")
+  ; After a character, in changed cells and in a full repaint.
+  (check-diffs 20 5 "abc" (string "\e[1;19Hx" e) (string "\e[2;20H" e "y"))
+  (check-diffs 5 2 "abcde" (string "\e[2J\e[1;1Hwxyz" e "vwxy" e))
+  ; On its own, and on a wide character.
+  (check-diffs 20 5 (string "\e[3;20H" e) "\e[3;20Hz" "\e[4;19H日\u0301"))
+
 (deftest links-across-diffs
   ; A link without an ID that grows is sent whole, so it stays one link.
   (check-diffs 20 5 "\e]8;;https://a.test\e\\abc" "def\e]8;;\e\\ ghi"

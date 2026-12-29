@@ -885,6 +885,20 @@ fn writeCell(w: *Writer, s: *const Snapshot, c: Cell) Writer.Error!void {
     for (s.extra[c.extra_start..][0..c.extra_len]) |cp| try writeCodepoint(w, cp);
 }
 
+/// Writes `c`, the cell at column `x`, while wrapping is off.
+///
+/// A terminal may attach a combining mark to the cell before the cursor. With
+/// wrapping off, the cursor stays on the last column once it is written, so
+/// the mark would go to the wrong cell. Wrapping is therefore on for a
+/// character with marks that ends there: the cursor then counts as past it.
+fn writeCellAt(w: *Writer, s: *const Snapshot, c: Cell, x: usize) Writer.Error!void {
+    const next = x + @as(usize, if (c.wide) 2 else 1);
+    const wrap = c.extra_len > 0 and next >= s.cols;
+    if (wrap) try writeMode(w, 7, true);
+    try writeCell(w, s, c);
+    if (wrap) try writeMode(w, 7, false);
+}
+
 fn writeCodepoint(w: *Writer, cp: u21) Writer.Error!void {
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(cp, &buf) catch std.unicode.utf8Encode(0xfffd, &buf) catch unreachable;
@@ -982,7 +996,7 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
         const end = s.row_ends[y];
         if (end == 0) continue;
         try w.print("\x1b[{d}H", .{y + 1});
-        for (row[0..end]) |c| {
+        for (row[0..end], 0..) |c, x| {
             if (c.tail) continue;
             if (c.link != link) {
                 if (link != 0) try w.writeAll(link_close);
@@ -993,7 +1007,7 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
                 try writeStyle(w, s.styles[c.style]);
                 pen = c.style;
             }
-            try writeCell(w, s, c);
+            try writeCellAt(w, s, c, x);
         }
     }
     if (link != 0) try w.writeAll(link_close);
@@ -1011,7 +1025,8 @@ const repaint_start = "\x1b[H\x1b[2J";
 /// The client shows `old` exactly, with no link open and the default pen,
 /// as every frame leaves it, so a mode is written only when it changes.
 /// Cells are painted with absolute positions and no wrapping, so origin mode
-/// and wrapping are reset first if `old` has them set.
+/// and wrapping are reset first if `old` has them set; `writeCellAt` has the
+/// one exception.
 ///
 /// When the sizes match, this is the shortest of three bodies: a full
 /// repaint, the changed cells, and a scroll followed by the cells it leaves
@@ -1360,7 +1375,7 @@ fn writeChanges(w: *Writer, new_: *const Snapshot, paint: []const bool) Writer.E
                 try writeStyle(w, new_.styles[c.style]);
                 pen = styleBits(new_, c);
             }
-            try writeCell(w, new_, c);
+            try writeCellAt(w, new_, c, x);
             x += if (c.wide) 2 else 1;
             // Writing the last column leaves the cursor there, not past it.
             cur_x = if (x < cols) x else null;

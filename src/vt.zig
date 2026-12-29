@@ -312,7 +312,15 @@ const Snapshot = struct {
     modes: Modes,
     mouse_event: MouseEvent,
     mouse_format: MouseFormat,
-    /// A hash of everything above, for `hash` and for a quick inequality.
+    /// A hash of each row that agrees with `rowEql`, so rows with different
+    /// hashes differ.
+    row_hashes: []u64,
+    /// The column after each row's last non-blank cell, or 0 for a blank row.
+    row_ends: []u16,
+    /// A lower bound on the bytes of a full repaint.
+    min_repaint: usize,
+    /// A hash of what the snapshot shows, for `hash` and for a quick
+    /// inequality.
     digest: u64,
     /// The allocation that holds the slices above.
     arena: std.heap.ArenaAllocator,
@@ -334,11 +342,17 @@ fn getSnapshot(argv: []const wattle.Value, n: i32) wattle.Error!*Snapshot {
     return wattle.getAbstract(Snapshot, argv, n, &snapshot_type);
 }
 
+/// The number a page of the terminal gives a link.
+const LinkKey = @typeInfo(@typeInfo(@TypeOf(ghostty.Page.lookupHyperlink)).@"fn".return_type.?).optional.child;
+
 /// Builds a snapshot's slices, interning styles and links.
 const Builder = struct {
     arena: std.mem.Allocator,
     cells: []Cell,
     styles: std.ArrayList(Style) = .empty,
+    /// The index `styleOf` last returned. Neighbouring cells mostly have the
+    /// same style, so this saves most of the lookups.
+    last_style: u16 = 0,
     style_index: std.AutoHashMapUnmanaged(u128, u16) = .empty,
     links: std.ArrayList(Link) = .empty,
     /// From an explicit ID and URI, or an implicit number, to an index.
@@ -347,16 +361,20 @@ const Builder = struct {
     extra: std.ArrayList(u21) = .empty,
 
     fn styleOf(b: *Builder, s: Style) error{OutOfMemory}!u16 {
-        const gop = try b.style_index.getOrPut(b.arena, @bitCast(s));
+        const bits: u128 = @bitCast(s);
+        if (b.last_style < b.styles.items.len and
+            bits == @as(u128, @bitCast(b.styles.items[b.last_style]))) return b.last_style;
+        const gop = try b.style_index.getOrPut(b.arena, bits);
         if (!gop.found_existing) {
             if (b.styles.items.len > std.math.maxInt(u16)) return error.OutOfMemory;
             gop.value_ptr.* = @intCast(b.styles.items.len);
             try b.styles.append(b.arena, s);
         }
+        b.last_style = gop.value_ptr.*;
         return gop.value_ptr.*;
     }
 
-    fn linkOf(b: *Builder, page: *const ghostty.Page, id: @typeInfo(@typeInfo(@TypeOf(ghostty.Page.lookupHyperlink)).@"fn".return_type.?).optional.child) error{OutOfMemory}!u16 {
+    fn linkOf(b: *Builder, page: *const ghostty.Page, id: LinkKey) error{OutOfMemory}!u16 {
         const entry = page.hyperlink_set.get(page.memory, id);
         const uri = entry.uri.slice(page.memory);
         if (b.links.items.len >= std.math.maxInt(u16)) return error.OutOfMemory;
@@ -406,6 +424,12 @@ fn copyCells(b: *Builder, t: *Terminal) error{OutOfMemory}!void {
         };
         const page = pin.node.page();
         const row_cells = pin.cells(.all);
+        // The last style and link looked up. Their IDs are the page's own, so
+        // they hold only within a row.
+        var last_style_id: @FieldType(ghostty.Cell, "style_id") = 0;
+        var last_style: u16 = default_style;
+        var last_id: ?LinkKey = null;
+        var last_link: u16 = 0;
         for (0..cols) |x| {
             const out = &b.cells[y * cols + x];
             if (x >= row_cells.len) {
@@ -414,6 +438,8 @@ fn copyCells(b: *Builder, t: *Terminal) error{OutOfMemory}!void {
             }
             const cell = &row_cells[x];
             out.* = blank(default_style);
+            // Most cells of most screens were never written.
+            if (@as(u64, @bitCast(cell.*)) == 0) continue;
             switch (cell.wide) {
                 // The second column of a wide character is drawn with it.
                 .spacer_tail => {
@@ -438,9 +464,19 @@ fn copyCells(b: *Builder, t: *Terminal) error{OutOfMemory}!void {
                 },
                 .codepoint, .codepoint_grapheme => {},
             }
-            out.style = try b.styleOf(pin.style(cell));
+            if (cell.style_id != last_style_id) {
+                last_style = try b.styleOf(pin.style(cell));
+                last_style_id = cell.style_id;
+            }
+            out.style = last_style;
             if (cell.hyperlink) {
-                if (page.lookupHyperlink(cell)) |id| out.link = try b.linkOf(page, id);
+                if (page.lookupHyperlink(cell)) |id| {
+                    if (last_id == null or last_id.? != id) {
+                        last_link = try b.linkOf(page, id);
+                        last_id = id;
+                    }
+                    out.link = last_link;
+                }
             }
             const cp = cell.codepoint();
             const extra = if (cell.content_tag == .codepoint_grapheme) pin.grapheme(cell) orelse &.{} else &.{};
@@ -505,6 +541,9 @@ fn emptySnapshot(arena: std.heap.ArenaAllocator) Snapshot {
         .modes = .{},
         .mouse_event = .none,
         .mouse_format = .x10,
+        .row_hashes = &.{},
+        .row_ends = &.{},
+        .min_repaint = 0,
         .digest = 0,
         .arena = arena,
     };
@@ -546,15 +585,24 @@ fn fill(s: *Snapshot, t: *Vt) error{OutOfMemory}!void {
         },
         .mouse_event = term.flags.mouse_event,
         .mouse_format = term.flags.mouse_format,
+        .row_hashes = try arena.alloc(u64, term.rows),
+        .row_ends = try arena.alloc(u16, term.rows),
+        .min_repaint = 0,
         .digest = 0,
         .arena = s.arena,
     };
-    s.digest = digestOf(s);
+    try summarise(s);
 }
 
 /// Passes what a snapshot shows, resolved, to `ctx`, which has `int` and `bytes`.
-/// Equality, ordering and hashing all go through this, so they agree.
+/// This is what defines equality; `summarise` and `shows` must agree with it.
 fn visit(s: *const Snapshot, ctx: anytype) void {
+    visitHeader(s, ctx);
+    visitCells(s, ctx);
+}
+
+/// Passes everything but the cells to `ctx`.
+fn visitHeader(s: *const Snapshot, ctx: anytype) void {
     ctx.int(s.cols);
     ctx.int(s.rows);
     ctx.int(s.cursor_x);
@@ -567,6 +615,9 @@ fn visit(s: *const Snapshot, ctx: anytype) void {
     ctx.bytes(s.title);
     // The count changes with every copy, so it stands for the text too.
     ctx.int(s.clipboard_count);
+}
+
+fn visitCells(s: *const Snapshot, ctx: anytype) void {
     for (s.cells) |c| {
         ctx.int(c.cp);
         ctx.int(@as(u2, @intFromBool(c.wide)) | @as(u2, @intFromBool(c.tail)) << 1);
@@ -606,10 +657,90 @@ const Hasher = struct {
     }
 };
 
-fn digestOf(s: *const Snapshot) u64 {
+/// Folds `v` into the hash `h`, with `k` as the multiplier.
+fn mix(h: u64, v: u64, k: u64) u64 {
+    const product = @as(u128, h ^ v) * k;
+    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+}
+
+const mix_seed: u64 = 0xa0761d6478bd642f;
+const mix_key: u64 = 0xe7037ed1a0b428db;
+
+/// Sets the row hashes, row ends, repaint bound and digest of `s` from the
+/// rest of it.
+///
+/// Each distinct style and link is hashed once, so a cell costs a few
+/// multiplications and a row's trailing blanks cost none.
+fn summarise(s: *Snapshot) error{OutOfMemory}!void {
+    const arena = s.arena.allocator();
+    const styles = try arena.alloc(u64, s.styles.len);
+    for (styles, s.styles) |*h, style| {
+        const bits: u128 = @bitCast(style);
+        // An even multiplier would lose bits of the hash it multiplies.
+        h.* = std.hash.Wyhash.hash(mix_seed, std.mem.asBytes(&bits)) | 1;
+    }
+    // Links as `rowEql` compares them, and as equality does.
+    const raw = try arena.alloc(u64, s.links.len);
+    const shown = try arena.alloc(u64, s.links.len);
+    for (raw, shown, s.links) |*r, *d, l| {
+        r.* = linkHash(l, l.raw);
+        d.* = linkHash(l, if (l.id == .implicit) l.id.implicit else 0);
+    }
+
+    var digest: Hasher = .{ .h = .init(0) };
+    visitHeader(s, &digest);
+    s.min_repaint = repaint_start.len;
+    for (0..s.rows) |y| {
+        const row = rowOf(s, y);
+        var end = row.len;
+        while (end > 0 and isBlank(s, row[end - 1])) end -= 1;
+        s.row_ends[y] = @intCast(end);
+        s.row_hashes[y] = rowHash(s, row[0..end], styles, raw);
+        var linked = false;
+        // A row that is not blank has a cursor position of at least four
+        // bytes, and at least one byte for each character.
+        if (end > 0) s.min_repaint += 4;
+        for (row[0..end]) |c| {
+            if (!c.tail) s.min_repaint += 1;
+            if (c.link != 0) linked = true;
+        }
+        const h = if (linked) rowHash(s, row[0..end], styles, shown) else s.row_hashes[y];
+        digest.h.update(std.mem.asBytes(&h));
+    }
+    s.digest = digest.h.final();
+}
+
+/// Returns a hash of `l`, with `n` as its number if it has no ID.
+fn linkHash(l: Link, n: u32) u64 {
     var h: Hasher = .{ .h = .init(0) };
-    visit(s, &h);
+    h.bytes(l.uri);
+    switch (l.id) {
+        .explicit => |id| {
+            h.int(1);
+            h.bytes(id);
+        },
+        .implicit => {
+            h.int(2);
+            h.int(n);
+        },
+    }
     return h.h.final();
+}
+
+/// Returns a hash of `cells`, given the hashes of the styles and links of `s`.
+fn rowHash(s: *const Snapshot, cells: []const Cell, styles: []const u64, links: []const u64) u64 {
+    var h: u64 = mix_seed ^ cells.len;
+    for (cells) |c| {
+        const shape = @as(u64, c.cp) | @as(u64, @intFromBool(c.wide)) << 21 |
+            @as(u64, @intFromBool(c.tail)) << 22 | @as(u64, @intFromBool(c.link != 0)) << 23 |
+            @as(u64, c.extra_len) << 32;
+        h = mix(h, shape, styles[c.style]);
+        if (c.extra_len > 0) for (extraOf(s, c)) |cp| {
+            h = mix(h, cp, mix_key);
+        };
+        if (c.link != 0) h = mix(h, links[c.link - 1], mix_key);
+    }
+    return h;
 }
 
 /// Records a snapshot's values in order, for comparing with another's.
@@ -636,7 +767,19 @@ const Recorder = struct {
 
 /// Returns whether `a` and `b` show the same thing.
 fn same(a: *const Snapshot, b: *const Snapshot) bool {
-    return a == b or (a.digest == b.digest and order(a, b) == .eq);
+    return a == b or (a.digest == b.digest and shows(a, b));
+}
+
+/// Returns whether everything `visit` passes on is the same for `a` and `b`.
+fn shows(a: *const Snapshot, b: *const Snapshot) bool {
+    if (a.cols != b.cols or a.rows != b.rows or
+        a.cursor_x != b.cursor_x or a.cursor_y != b.cursor_y or
+        a.cursor_shape != b.cursor_shape or a.cursor_blink != b.cursor_blink or
+        a.modes != b.modes or a.mouse_event != b.mouse_event or
+        a.mouse_format != b.mouse_format or a.clipboard_count != b.clipboard_count or
+        !std.mem.eql(u8, a.title, b.title)) return false;
+    for (0..a.rows) |y| if (!rowEqlBy(.shown, a, y, b, y)) return false;
+    return true;
 }
 
 /// Orders two snapshots: by digest, then by what they show. Implements the
@@ -644,6 +787,8 @@ fn same(a: *const Snapshot, b: *const Snapshot) bool {
 fn order(a: *const Snapshot, b: *const Snapshot) std.math.Order {
     if (a == b) return .eq;
     if (a.digest != b.digest) return std.math.order(a.digest, b.digest);
+    if (shows(a, b)) return .eq;
+    // Two different screens with one digest, which is next to impossible.
     const la = &scratch.order_a;
     const lb = &scratch.order_b;
     defer resetList(la);
@@ -833,12 +978,8 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
     var pen: ?u16 = null;
     var link: u16 = 0;
     for (0..s.rows) |y| {
-        const row = s.cells[y * s.cols ..][0..s.cols];
-        var end: usize = row.len;
-        while (end > 0) : (end -= 1) {
-            const c = row[end - 1];
-            if (c.cp != 0 or c.tail or c.link != 0 or @as(u128, @bitCast(s.styles[c.style])) != 0) break;
-        }
+        const row = rowOf(s, y);
+        const end = s.row_ends[y];
         if (end == 0) continue;
         try w.print("\x1b[{d}H", .{y + 1});
         for (row[0..end]) |c| {
@@ -862,6 +1003,8 @@ fn writeRows(w: *Writer, s: *const Snapshot) Writer.Error!void {
 /// What a diff body can fail with.
 const DiffError = Writer.Error || std.mem.Allocator.Error;
 
+/// What a full repaint starts with.
+const repaint_start = "\x1b[H\x1b[2J";
 
 /// Writes the bytes that turn the client's screen from `old` into `new`.
 ///
@@ -879,33 +1022,43 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!
     var body = &scratch.body;
     defer resetWriter(best);
     defer resetWriter(body);
-    try best.writer.writeAll("\x1b[H\x1b[2J");
-    try writeRows(&best.writer, new_);
 
-    if (old.cols == new_.cols and old.rows == new_.rows) {
-        const n = @as(usize, new_.cols) * new_.rows;
-        const paint = try allocator.alloc(bool, n);
+    const resized = old.cols != new_.cols or old.rows != new_.rows;
+    // A body of no cells leaves the client's screen as it is.
+    var painted = true;
+    if (resized) {
+        try writeRepaint(&best.writer, new_);
+    } else {
+        const paint = try allocator.alloc(bool, new_.cells.len);
         defer allocator.free(paint);
         const src = try allocator.alloc(?u16, new_.rows);
         defer allocator.free(src);
+        const in_place = try allocator.alloc(bool, new_.rows);
+        defer allocator.free(in_place);
+        for (in_place, 0..) |*p, y| p.* = rowEql(old, y, new_, y);
+        painted = std.mem.indexOfScalar(bool, in_place, false) != null;
 
-        for (src, 0..) |*r, y| r.* = @intCast(y);
-        try markChanges(paint, old, new_, src);
-        try writeChanges(&body.writer, new_, paint);
-        if (body.written().len < best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
+        if (painted) {
+            for (src, 0..) |*r, y| r.* = @intCast(y);
+            try markChanges(paint, old, new_, src, in_place);
+            try writeChanges(&best.writer, new_, paint);
+            // The repaint is written only if it could be the shorter.
+            if (best.written().len >= new_.min_repaint) {
+                try writeRepaint(&body.writer, new_);
+                if (body.written().len <= best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
+            }
 
-        if (findScroll(old, new_)) |scroll| {
-            body.clearRetainingCapacity();
-            scroll.apply(src);
-            try markChanges(paint, old, new_, src);
-            try scroll.write(&body.writer);
-            try writeChanges(&body.writer, new_, paint);
-            if (body.written().len < best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
+            if (findScroll(old, new_, in_place)) |scroll| {
+                body.clearRetainingCapacity();
+                scroll.apply(src);
+                try markChanges(paint, old, new_, src, in_place);
+                try scroll.write(&body.writer);
+                try writeChanges(&body.writer, new_, paint);
+                if (body.written().len < best.written().len) std.mem.swap(*std.Io.Writer.Allocating, &best, &body);
+            }
         }
     }
 
-    // A body of no cells leaves the client's screen as it is.
-    const painted = old.cols != new_.cols or old.rows != new_.rows or !cellsEql(old, new_);
     var origin = old.modes.origin;
     var wraparound = old.modes.wraparound;
     if (painted) {
@@ -918,10 +1071,10 @@ fn writeDiff(w: *Writer, old: *const Snapshot, new_: *const Snapshot) DiffError!
     try writeTail(w, old, new_, painted, origin, wraparound);
 }
 
-/// Returns whether `a` and `b`, of the same size, have the same cells.
-fn cellsEql(a: *const Snapshot, b: *const Snapshot) bool {
-    for (0..a.rows) |y| if (!rowEql(a, y, b, y)) return false;
-    return true;
+/// Writes a clear of the screen and then the cells of `s`.
+fn writeRepaint(w: *Writer, s: *const Snapshot) Writer.Error!void {
+    try w.writeAll(repaint_start);
+    try writeRows(w, s);
 }
 
 /// Writes the title, the clipboard, the modes and the cursor where they
@@ -1011,25 +1164,33 @@ fn extraOf(s: *const Snapshot, c: Cell) []const u21 {
     return s.extra[c.extra_start..][0..c.extra_len];
 }
 
-/// Returns whether link `la` of `a` is link `lb` of `b`. A link without an
-/// ID is compared by the terminal's own number, so the two snapshots must
-/// come from the same terminal for the answer to mean anything.
-fn linkEql(a: *const Snapshot, la: u16, b: *const Snapshot, lb: u16) bool {
+/// How to compare links without an ID: by the terminal's own number, which
+/// tells whether two snapshots of one terminal have the same link, or by the
+/// order of appearance, which is what a snapshot shows.
+const LinkBy = enum { raw, shown };
+
+/// Returns whether link `la` of `a` is link `lb` of `b`. By `.raw`, the two
+/// snapshots must come from the same terminal for the answer to mean
+/// anything.
+fn linkEql(comptime by: LinkBy, a: *const Snapshot, la: u16, b: *const Snapshot, lb: u16) bool {
     if (la == 0 or lb == 0) return la == lb;
     const x = a.links[la - 1];
     const y = b.links[lb - 1];
     if (!std.mem.eql(u8, x.uri, y.uri)) return false;
     return switch (x.id) {
         .explicit => |id| y.id == .explicit and std.mem.eql(u8, id, y.id.explicit),
-        .implicit => y.id == .implicit and x.raw == y.raw,
+        .implicit => |n| y.id == .implicit and switch (by) {
+            .raw => x.raw == y.raw,
+            .shown => n == y.id.implicit,
+        },
     };
 }
 
-fn cellEql(a: *const Snapshot, ca: Cell, b: *const Snapshot, cb: Cell) bool {
-    return ca.cp == cb.cp and ca.wide == cb.wide and ca.tail == cb.tail and
-        styleBits(a, ca) == styleBits(b, cb) and
-        std.mem.eql(u21, extraOf(a, ca), extraOf(b, cb)) and
-        linkEql(a, ca.link, b, cb.link);
+inline fn cellEql(comptime by: LinkBy, a: *const Snapshot, ca: Cell, b: *const Snapshot, cb: Cell) bool {
+    if (ca.cp != cb.cp or ca.wide != cb.wide or ca.tail != cb.tail or
+        ca.extra_len != cb.extra_len or styleBits(a, ca) != styleBits(b, cb)) return false;
+    if (ca.extra_len > 0 and !std.mem.eql(u21, extraOf(a, ca), extraOf(b, cb))) return false;
+    return (ca.link == 0 and cb.link == 0) or linkEql(by, a, ca.link, b, cb.link);
 }
 
 /// Returns whether `c` is what an erase with the default pen leaves.
@@ -1041,35 +1202,17 @@ fn rowOf(s: *const Snapshot, y: usize) []const Cell {
     return s.cells[y * s.cols ..][0..s.cols];
 }
 
+/// Returns whether row `ay` of `a` is row `by` of `b`. The rows must have the
+/// same length.
 fn rowEql(a: *const Snapshot, ay: usize, b: *const Snapshot, by: usize) bool {
-    for (rowOf(a, ay), rowOf(b, by)) |ca, cb| if (!cellEql(a, ca, b, cb)) return false;
-    return true;
+    return a.row_hashes[ay] == b.row_hashes[by] and rowEqlBy(.raw, a, ay, b, by);
 }
 
-fn rowBlank(s: *const Snapshot, y: usize) bool {
-    for (rowOf(s, y)) |c| if (!isBlank(s, c)) return false;
+fn rowEqlBy(comptime by: LinkBy, a: *const Snapshot, ay: usize, b: *const Snapshot, b_y: usize) bool {
+    const end = a.row_ends[ay];
+    if (end != b.row_ends[b_y]) return false;
+    for (rowOf(a, ay)[0..end], rowOf(b, b_y)[0..end]) |ca, cb| if (!cellEql(by, a, ca, b, cb)) return false;
     return true;
-}
-
-/// Returns a hash of row `y` that agrees with `rowEql`.
-fn rowHash(s: *const Snapshot, y: usize) u64 {
-    var h: Hasher = .{ .h = .init(0) };
-    for (rowOf(s, y)) |c| {
-        h.int(c.cp);
-        h.int(@as(u2, @intFromBool(c.wide)) | @as(u2, @intFromBool(c.tail)) << 1);
-        h.int(styleBits(s, c));
-        h.int(c.extra_len);
-        for (extraOf(s, c)) |cp| h.int(cp);
-        if (c.link != 0) {
-            const l = s.links[c.link - 1];
-            h.bytes(l.uri);
-            switch (l.id) {
-                .explicit => |id| h.bytes(id),
-                .implicit => h.int(l.raw),
-            }
-        }
-    }
-    return h.h.final();
 }
 
 // --------------------------------------------------------------------------
@@ -1091,12 +1234,18 @@ fn oldCell(old: *const Snapshot, src: ?u16, x: usize) ?Cell {
 /// a link without an ID is written whole once any of its cells is, since the
 /// client gives each link it opens a number of its own: a link written in
 /// two parts would be two links.
-fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: []const ?u16) std.mem.Allocator.Error!void {
+///
+/// `in_place[y]` says whether row `y` is the same in `old` and `new`.
+fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: []const ?u16, in_place: []const bool) std.mem.Allocator.Error!void {
     const cols: usize = new_.cols;
     for (0..new_.rows) |y| {
-        const row = rowOf(new_, y);
-        for (paint[y * cols ..][0..cols], row, 0..) |*p, c, x| {
-            p.* = if (oldCell(old, src[y], x)) |o| !cellEql(old, o, new_, c) else !isBlank(new_, c);
+        const marks = paint[y * cols ..][0..cols];
+        if (src[y] == @as(?u16, @intCast(y)) and in_place[y]) {
+            @memset(marks, false);
+            continue;
+        }
+        for (marks, rowOf(new_, y), 0..) |*p, c, x| {
+            p.* = if (oldCell(old, src[y], x)) |o| !cellEql(.raw, old, o, new_, c) else !isBlank(new_, c);
         }
     }
 
@@ -1106,6 +1255,7 @@ fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: 
         for (0..new_.rows) |y| {
             const row = rowOf(new_, y);
             const marks = paint[y * cols ..][0..cols];
+            if (!anyMarked(marks)) continue;
             for (0..cols - 1) |x| {
                 if (!marks[x]) continue;
                 const o = oldCell(old, src[y], x);
@@ -1119,6 +1269,7 @@ fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: 
             }
         }
 
+        if (new_.links.len == 0) return;
         for (paint, new_.cells) |p, c| {
             if (!p or c.link == 0) continue;
             const l = new_.links[c.link - 1];
@@ -1136,6 +1287,10 @@ fn markChanges(paint: []bool, old: *const Snapshot, new_: *const Snapshot, src: 
         }
         if (!grew) return;
     }
+}
+
+fn anyMarked(marks: []const bool) bool {
+    return std.mem.indexOfScalar(bool, marks, true) != null;
 }
 
 /// The most unchanged cells written over rather than moved past, when that
@@ -1157,8 +1312,8 @@ fn writeChanges(w: *Writer, new_: *const Snapshot, paint: []const bool) Writer.E
     for (0..new_.rows) |y| {
         const row = rowOf(new_, y);
         const marks = paint[y * cols ..][0..cols];
-        var end: usize = cols;
-        while (end > 0 and isBlank(new_, row[end - 1])) end -= 1;
+        if (!anyMarked(marks)) continue;
+        const end: usize = new_.row_ends[y];
         var x: usize = 0;
         while (x < cols) {
             if (!marks[x]) {
@@ -1266,16 +1421,14 @@ const Scroll = struct {
 ///
 /// It looks for the longest run of rows each `n` rows below (or above) where
 /// it was in `old`. The run fixes the region: it ends `n` rows past the run.
-fn findScroll(old: *const Snapshot, new_: *const Snapshot) ?Scroll {
+///
+/// Rows are matched by hash alone. A false match only makes a poorer scroll,
+/// since `markChanges` compares the cells. `in_place` is as it is there.
+fn findScroll(old: *const Snapshot, new_: *const Snapshot, in_place: []const bool) ?Scroll {
     const rows: usize = new_.rows;
-    if (rows < 2) return null;
-    var old_hash: [1024]u64 = undefined;
-    var new_hash: [1024]u64 = undefined;
-    if (rows > old_hash.len) return null;
-    for (0..rows) |y| {
-        old_hash[y] = rowHash(old, y);
-        new_hash[y] = rowHash(new_, y);
-    }
+    if (rows < 2 or rows > 1024) return null;
+    const old_hash = old.row_hashes;
+    const new_hash = new_.row_hashes;
 
     var best: ?Scroll = null;
     var best_score: usize = 0;
@@ -1290,10 +1443,10 @@ fn findScroll(old: *const Snapshot, new_: *const Snapshot) ?Scroll {
             while (y <= last) : (y += 1) {
                 const matches = y < last and blk: {
                     const oy = if (up) y + n else y - n;
-                    break :blk new_hash[y] == old_hash[oy] and rowEql(old, oy, new_, y);
+                    break :blk new_hash[y] == old_hash[oy];
                 };
                 if (matches) {
-                    if (!rowBlank(new_, y) and !(new_hash[y] == old_hash[y] and rowEql(old, y, new_, y))) score += 1;
+                    if (new_.row_ends[y] != 0 and !in_place[y]) score += 1;
                     continue;
                 }
                 if (score > best_score and y > run_start) {

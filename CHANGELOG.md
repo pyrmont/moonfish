@@ -6,3 +6,5 @@ since the most recent release are under Unreleased.
 ## Unreleased
 
 - Added a notice of the user's detached sessions when a login shell starts.
+- Reduced the time taken to send a change to the screen, most of all when much
+  of the screen is blank.

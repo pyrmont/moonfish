@@ -313,7 +313,11 @@
       ; when it costs little more.
       (def front (first (t :sent)))
       (unless (= (t :assumed) (front :num))
-        (def resend (diff-fn (front :state) current))
+        ; The two may hold the same screen, as they do after an empty ack.
+        (def assumed-state ((sent-state t (t :assumed)) :state))
+        (def resend (if ((t :same?) (front :state) assumed-state)
+                      diff
+                      (diff-fn (front :state) current)))
         (when (or (<= (length resend) (length diff))
                   (and (< (length resend) 1000) (< (- (length resend) (length diff)) 100)))
           (put! t :assumed (front :num))

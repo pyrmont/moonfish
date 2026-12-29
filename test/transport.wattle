@@ -89,6 +89,20 @@
   (is (<= (+ at transport/rto-min) wake (+ at transport/rto-max transport/ack-delay)))
   (is (== first-send (sent t wake))))
 
+(deftest equal-states-share-a-diff
+  (var calls 0)
+  (def t (server {:diff (fn [old new] (++ calls) (diff old new))}))
+  (send t 0 0 {:old-num 0 :new-num 1 :diff []})
+  ; The empty ack makes state 1, which holds the same screen as state 0.
+  (is (== [] ((first (sent-next t 0)) :events)))
+  (transport/set-current! t "a")
+  (def now (transport/next-wakeup t 100))
+  (set calls 0)
+  (def inst (first (sent t now)))
+  (is (= 1 calls))
+  (is (= 0 (inst :old)))
+  (is (== (screen "a") (inst :events))))
+
 (deftest acked-state-becomes-the-base
   (def t (server))
   (send t 0 0 {:new-num 1})

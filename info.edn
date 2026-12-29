@@ -1,6 +1,6 @@
 {:name "moonfish"
  :group "net.inqk"
- :version "DEVEL"
+ :version "0.1.0"
  :description "A Mosh server built on libghostty-vt"
  :author "Michael Camilleri"
  :license "MIT"

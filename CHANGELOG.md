@@ -3,7 +3,7 @@
 Each release lists what changed since the release before it. The changes made
 since the most recent release are under Unreleased.
 
-## Unreleased
+## 0.1.0 (2026-12-30)
 
 The first release of Moonfish, a Mosh server built on Ghostty's terminal
 emulator, libghostty-vt. It provides `moonfish`, a replacement for

@@ -13,10 +13,6 @@ modules in Zig.
 [libghostty-vt]: https://github.com/ghostty-org/ghostty
 [Wattle]: https://github.com/pyrmont/wattle
 
-Moonfish is in development. It runs sessions with stock `mosh-client`;
-each update sends whichever is shortest: a full repaint, the changed cells,
-or a scroll followed by the changed cells.
-
 ## Using
 
 Install `moonfish` on the server and point the client at it:
